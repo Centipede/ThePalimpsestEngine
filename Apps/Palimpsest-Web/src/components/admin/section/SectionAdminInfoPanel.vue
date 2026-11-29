@@ -48,6 +48,15 @@
             >
               <span class="job-row__blocks">{{ row.job.gather_info_status.remaining_blocks.length }}b</span>
             </sl-tooltip>
+            <!-- A pyramid step that has been retried. The cap is 3, after which the step is
+                 abandoned; the fix is to start the run again. -->
+            <sl-tooltip
+              v-else-if="pyramidAttempts(row).length"
+              :content="pyramidAttemptsTooltip(row)"
+              hoist
+            >
+              <span class="job-row__blocks job-row__blocks--retry">×{{ pyramidAttemptsMax(row) }}</span>
+            </sl-tooltip>
           </div>
 
           <transition name="expand">
@@ -162,6 +171,12 @@
           </sl-tooltip>
           <sl-tooltip content="Outline" hoist>
             <sl-badge :variant="isEssentialCompleted('outline') ? 'success' : 'neutral'" pill size="small">O</sl-badge>
+          </sl-tooltip>
+          <sl-tooltip
+            :content="isEssentialCompleted('absorbed') ? 'Absorbed: the summary stands for this section and everything beneath it' : 'Not absorbed: the summary covers this section only'"
+            hoist
+          >
+            <sl-badge :variant="isEssentialCompleted('absorbed') ? 'success' : 'neutral'" pill size="small">A</sl-badge>
           </sl-tooltip>
         </div>
       </div>
@@ -356,10 +371,31 @@ const PHASE_ABBREV: Record<string, string> = {
   blocks_find_facets: 'BF',
   section_cluster_findings: 'SC',
   section_digest_essentials: 'SD',
+  section_essentials: 'SE',
+  section_essentials_pyramid: 'SP',
 };
 
 function phaseAbbrev(phase: BackgroundJobStatus['phase']): string {
   return PHASE_ABBREV[phase] ?? phase;
+}
+
+/**
+ * The pyramid walk reports retries instead of remaining blocks: one entry per step it has
+ * had to try again, which is the only live sign that a run is struggling. The status
+ * endpoint cannot show this - it always reports zero attempts.
+ */
+function pyramidAttempts(row: JobRow): [string, number][] {
+  return Object.entries(row.job.gather_info_status.pyramid_attempts ?? {});
+}
+
+function pyramidAttemptsMax(row: JobRow): number {
+  return pyramidAttempts(row).reduce((max, [, tries]) => Math.max(max, tries), 0);
+}
+
+function pyramidAttemptsTooltip(row: JobRow): string {
+  return pyramidAttempts(row)
+    .map(([step, tries]) => `${step}: ${tries} of 3 attempts`)
+    .join('\n');
 }
 
 /** The facet's own symbol, falling back to its initial when the facet store has no entry. */
@@ -578,6 +614,11 @@ defineExpose({ refreshTask: fetchActiveBackgroundTask });
   font-family: var(--sl-font-mono);
   font-size: 0.7rem;
   color: var(--sl-color-neutral-500);
+}
+
+.job-row__blocks--retry {
+  color: var(--sl-color-danger-600);
+  font-weight: 600;
 }
 
 .job-row--queued {
