@@ -135,10 +135,22 @@ export interface ContentEmphasis {
 }
 
 export interface BackgroundJobStatus {
-  phase: 'blocks_summarize' | 'blocks_find_facets' | 'section_cluster_findings' | 'section_digest_essentials';
+  phase:
+    | 'blocks_summarize'
+    | 'blocks_find_facets'
+    | 'section_cluster_findings'
+    | 'section_digest_essentials'
+    | 'section_essentials'
+    | 'section_essentials_pyramid';
   // Null until the phase has something left to do, so always guard before reading .length.
   remaining_facets: string[] | null;
   remaining_blocks: string[] | null;
+  /**
+   * Pyramid phase only: step key ('down:main.p2' / 'up:main.p2') to how many times it has
+   * been tried. The cap is 3, after which the step is abandoned and counted in the status
+   * report's steps_abandoned. Absent on every other phase.
+   */
+  pyramid_attempts?: Record<string, number>;
 }
 
 export interface BackgroundJob {
@@ -205,7 +217,7 @@ export interface PMCompleted {
     facets: string[];
     /** machine_name_plural: block findings in this section are clustered into FindingContexts */
     facet_contexts?: string[];
-    /** 'digest' / 'outline' */
+    /** 'digest' / 'outline' / 'absorbed' (sections only; blocks carry 'digest' alone) */
     essentials: string[];
 }
 
@@ -214,6 +226,16 @@ export interface ProcessingManifest {
     log: PMLogEntry[];
 }
 
+/**
+ * The same five prose fields twice over, since the essentials pyramid.
+ *
+ * The unprefixed five are the final values: once absorbed_at is set they describe the
+ * section AND everything beneath it, and the backend guarantees they are written as a
+ * complete set. The own_* five are what the section's own text alone established; an
+ * absorb never overwrites them, which is what makes the upward step re-runnable. They
+ * are optional because only the section info/ payload carries them - the structure
+ * payloads leave them out deliberately, to avoid a second copy of every summary.
+ */
 export interface EssentialDigest {
     id: number;
     in_book_mn: string | null;
@@ -224,6 +246,13 @@ export interface EssentialDigest {
     prose_summary: string | null;
     brief_summary: string | null;
     llm_summary: string | null;
+    /** When the five final fields were last made to stand for the whole subtree; null = this section only. */
+    absorbed_at?: string | null;
+    own_caption?: string | null;
+    own_theme?: string | null;
+    own_prose_summary?: string | null;
+    own_brief_summary?: string | null;
+    own_llm_summary?: string | null;
 }
 
 export interface EssentialOutline {
@@ -422,6 +451,60 @@ export interface SectionContentResponse {
 export interface SectionInformationResponse {
     essentials: SectionEssentials | null;
     findings: SectionFindings;
+}
+
+/**
+ * GET maintenance/essentials_pyramid_status - the free, pollable preview of an essentials
+ * pyramid run over a section and its descendants. Read-only and no LLM call, which is why
+ * it is safe to open a panel on; every step it reports as remaining, by contrast, is one
+ * paid call.
+ */
+export interface PyramidTotals {
+    sections: number;
+    with_text: number;
+    /** No text and no subsections: can never be absorbed, so never a denominator. */
+    vacuous: number;
+    own_done: number;
+    absorbed_done: number;
+    steps_total: number;
+    /** The number of LLM calls a run started now would make. */
+    steps_remaining: number;
+    /** Steps that failed three times and were given up on. */
+    steps_abandoned: number;
+}
+
+export interface PyramidSectionRow {
+    path_full: string;
+    /** Number and title, ready to print: '6.4.3 The impeachment'. */
+    label: string;
+    depth: number;
+    has_text: boolean;
+    /** Direct subsections; 0 = leaf, and a leaf is owed no upward step. */
+    children: number;
+    vacuous: boolean;
+    digest: boolean;
+    own_done: boolean;
+    /** A pre-pyramid summary that a run will rewrite: the adopt command has not been run. */
+    legacy: boolean;
+    absorbed_done: boolean;
+    absorbed_at: string | null;
+    /** What the processing manifest records as finished: 'digest', 'outline', 'absorbed'. */
+    flags: string[];
+    /** Always 0 from this endpoint; live counts are the job's pyramid_attempts. */
+    attempts: number;
+}
+
+export interface PyramidStatusReport {
+    root: string;
+    book: string;
+    force: boolean;
+    /** What the report was computed for - always ['digest', 'outline'] from this endpoint. */
+    needs: string[];
+    totals: PyramidTotals;
+    /** 'down:<path_full>' / 'up:<path_full>', or null when nothing is owed. */
+    next_step: string | null;
+    /** The subtree in reading order (depth-first, pre-order), so depth indents directly. */
+    sections: PyramidSectionRow[];
 }
 
 export interface BookStructure {

@@ -58,6 +58,33 @@
             >
               {{ facetLabel(facetType) }}
             </sl-checkbox>
+
+            <template v-if="group.key === 'section'">
+              <div class="portal-divider"></div>
+              <sl-tooltip
+                content="Builds the pyramid: every section in this subtree gets a summary that stands for itself and everything beneath it. With this ticked, Digest and Outline above become what the run's downward steps may rewrite."
+                hoist
+              >
+                <sl-checkbox
+                  size="small"
+                  :data-value="ABSORBED"
+                  :checked="absorbRequested"
+                  @sl-change="toggleOption('gather', 'section', 'essentials', ABSORBED, $event.target.checked)"
+                >
+                  Absorb <span class="portal-scope-hint">subtree</span>
+                </sl-checkbox>
+              </sl-tooltip>
+
+              <!-- Every remaining step is one paid LLM call, so the tick is never made blind. -->
+              <div v-if="absorbRequested" class="portal-cost" :class="{ 'portal-cost--warn': pyramidCost && pyramidCost.downs > 0 }">
+                <template v-if="pyramidCost">
+                  {{ pyramidCost.ups }} absorb step{{ pyramidCost.ups === 1 ? '' : 's' }};
+                  {{ pyramidCost.downs }} section{{ pyramidCost.downs === 1 ? '' : 's' }} will get a rewritten own-text summary.
+                </template>
+                <template v-else-if="pyramidLoading">Reading the subtree…</template>
+                <template v-else>Subtree cost unknown: the pyramid status could not be read.</template>
+              </div>
+            </template>
           </div>
         </div>
       </div>
@@ -126,6 +153,28 @@
               {{ facetLabel(facetType) }}
             </sl-checkbox>
 
+            <template v-if="group.key === 'section'">
+              <div class="portal-divider"></div>
+              <sl-tooltip
+                content="Un-absorbs the subtree: the digest row is kept, the section's own-text summary is put back into the final fields and absorbed_at is cleared. Sections with no own-text summary are left as they are. Nothing is deleted."
+                hoist
+              >
+                <sl-checkbox
+                  size="small"
+                  :data-value="ABSORBED"
+                  :checked="isTicked('delete', 'section', 'essentials', ABSORBED)"
+                  @sl-change="toggleOption('delete', 'section', 'essentials', ABSORBED, $event.target.checked)"
+                >
+                  Absorbed <span class="portal-scope-hint">restore own text</span>
+                </sl-checkbox>
+              </sl-tooltip>
+
+              <div v-if="isTicked('delete', 'section', 'essentials', 'digest')" class="portal-note">
+                Removing Digest already takes the absorbed layer with it, and invalidates the
+                absorbed summaries of this section's ancestors.
+              </div>
+            </template>
+
             <template v-if="group.key === 'contexts'">
               <div class="portal-divider"></div>
               <sl-checkbox
@@ -149,6 +198,15 @@
           </div>
         </div>
       </div>
+    </sl-details>
+
+    <sl-details summary="Pyramid" @sl-show="pyramidOpen = true" @sl-hide="pyramidOpen = false">
+      <SectionPyramidPanel
+        :report="pyramidReport"
+        :loading="pyramidLoading"
+        :needs="gatherOptions.section.essentials"
+        @refresh="refreshPyramid"
+      />
     </sl-details>
 
     <ConfirmDialog
@@ -182,6 +240,8 @@ import { computed, ref, watch } from 'vue';
 import type { BookStructure, SectionContentResponse } from '../../../types/library';
 import { useFacetsStore } from '../../../stores/facets.ts';
 import { useFacetExpectations } from '../../../composables/useFacetExpectations.ts';
+import { useEssentialsPyramidStatus } from '../../../composables/useEssentialsPyramidStatus.ts';
+import SectionPyramidPanel from './SectionPyramidPanel.vue';
 import ConfirmDialog from '../../worktools/ConfirmDialog.vue';
 import {
   removeSectionRecords,
@@ -197,6 +257,7 @@ import {
   suggestGatherOptions,
   type GatherOptions,
 } from '../../../utils/gatherSuggestion';
+import { ABSORBED, splitPyramidSteps } from '../../../utils/pyramidStatus';
 
 /**
  * The right-hand admin pane for a section: the two maintenance jobs that write to it.
@@ -208,6 +269,11 @@ import {
  * The two halves ask for the same three levels and differ only in what they do with
  * them, so the checkbox columns are rendered from one description of the levels rather
  * than written out six times.
+ *
+ * The third block is the essentials pyramid, which both other blocks reach into: ticking
+ * Absorb turns the gather into a pyramid walk over this section and its descendants, and
+ * removing the absorbed layer puts the own-text summaries back. The pyramid status is read
+ * here, where the cost of a tick and the state of the subtree are the same question.
  */
 
 const props = defineProps<{
@@ -245,6 +311,10 @@ interface LevelGroup {
 
 // Content keeps both essentials even though BlockEssentials.outline is still marked for
 // future use: the box has always been there, and the server decides what it can do.
+//
+// 'absorbed' is deliberately absent: it is a section-level essential, but one whose reach
+// is the whole subtree and whose two halves need their own labels, cost line and warning,
+// so each half renders it beside this loop rather than through it.
 const LEVEL_GROUPS: LevelGroup[] = [
   {
     key: 'section',
@@ -313,6 +383,39 @@ const nothingToGather = computed(() => isGatherOptionsEmpty(gatherOptions.value)
 // and that flag on its own removes nothing, so the same emptiness test answers for both.
 const nothingToRemove = computed(() => isGatherOptionsEmpty(deleteOptions.value));
 
+/**
+ * 'absorbed' in section.essentials is what makes start_gather_info take the pyramid phase
+ * rather than the plain per-section digest phase. It is an ordinary member of the body the
+ * panel already sends, so no second request is involved.
+ */
+const absorbRequested = computed(() => gatherOptions.value.section.essentials.includes(ABSORBED));
+
+const pyramidOpen = ref(false);
+
+// The status report covers the whole subtree, so it is read when someone is actually
+// looking at it: the Pyramid block open, or Absorb ticked and owed a cost sentence.
+const {
+  report: pyramidReport,
+  loading: pyramidLoading,
+  refresh: refreshPyramid,
+} = useEssentialsPyramidStatus(
+  () => props.machineName,
+  () => props.sectionPath,
+  () => pyramidOpen.value || absorbRequested.value,
+);
+
+/**
+ * What ticking Absorb would spend, split by direction, because the two are not alike: an
+ * up step adds a subtree summary and loses nothing, a down step rewrites a section's own
+ * summary. Computed against the panel's own ticks rather than the report's needs, so
+ * unticking Outline is reflected in the count.
+ */
+const pyramidCost = computed(() => {
+  if (!pyramidReport.value) return null;
+  const { downs, ups } = splitPyramidSteps(pyramidReport.value, gatherOptions.value.section.essentials);
+  return { downs: downs.length, ups: ups.length };
+});
+
 function resetGatherOptions() {
   gatherOptions.value = cloneGatherOptions(suggestedGatherOptions.value);
 }
@@ -373,7 +476,8 @@ function masterState(side: Side, level: Level): 'all' | 'some' | 'none' {
  * Ticks everything the scheme applies here, or clears the level outright once it is all
  * ticked. Clearing takes the boxes outside the scheme with it: they are the ones a hand
  * put there, and leaving them behind would make "All" off look like nothing is selected
- * while a facet is still armed.
+ * while a facet is still armed. Absorb is one of those boxes - relevantOptions does not
+ * name it, so "All" never ticks it, and clearing the level does untick it.
  */
 function toggleMaster(side: Side, level: Level) {
   const clearing = masterState(side, level) === 'all';
@@ -413,6 +517,9 @@ async function gatherSectionInfo() {
     // still names everything it is working on and would invite a double submit. The next
     // fetchSection() seeds again from the updated manifests.
     gatherOptions.value = emptyGatherOptions();
+    // A pyramid run takes one step per beat tick, so this only picks up what the start
+    // itself settled; the block's own reload button is how progress is followed.
+    if (pyramidOpen.value) refreshPyramid();
   } catch (e) {
     gatherError.value = e instanceof Error ? e.message : 'Failed to start the gather info job.';
     console.error('Failed to start gather info job:', e);
@@ -476,6 +583,7 @@ async function performRemove() {
     showRemoveConfirm.value = false;
     emit('records-removed');
     deleteOptions.value = emptyDeleteOptions();
+    if (pyramidOpen.value) refreshPyramid();
   } catch (e) {
     // Stays on screen beside the button that caused it, which is inside the dialog when
     // the dialog is what started the call.
@@ -591,5 +699,34 @@ async function performRemove() {
 .confirm-count {
   margin: 0;
   color: var(--sl-color-neutral-600);
+}
+
+/* The one control in these lists whose reach is the whole subtree, not this section. */
+.portal-scope-hint {
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--sl-color-neutral-500);
+}
+
+.portal-cost {
+  font-size: 0.7rem;
+  line-height: 1.35;
+  color: var(--sl-color-neutral-600);
+  padding: 0.25rem 0.35rem;
+  border-left: 2px solid var(--sl-color-neutral-300);
+}
+
+.portal-cost--warn {
+  color: var(--sl-color-warning-700);
+  border-left-color: var(--sl-color-warning-500);
+}
+
+.portal-note {
+  font-size: 0.7rem;
+  line-height: 1.35;
+  color: var(--sl-color-danger-700);
+  padding: 0.25rem 0.35rem;
+  border-left: 2px solid var(--sl-color-danger-400);
 }
 </style>

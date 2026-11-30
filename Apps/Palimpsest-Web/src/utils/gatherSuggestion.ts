@@ -69,6 +69,11 @@ export interface GatherSuggestionInput {
  * Facets outside the scheme for a level are never suggested, though the panel still
  * lists them: gathering a facet at a level it is not applied at stays possible as a
  * deliberate act.
+ *
+ * 'absorbed' is never suggested either, for the same reason and more sharply: it switches
+ * the run to a pyramid walk over this section AND every descendant, which is hours of
+ * wall clock and a paid LLM call per step. The panel lists it with the cost of ticking it;
+ * what it would cost is not something a seeded checkbox can say.
  */
 export function suggestGatherOptions(input: GatherSuggestionInput): GatherOptions {
     const { expectations, sectionCompleted, blockCompleteds } = input;
@@ -95,7 +100,8 @@ export function suggestGatherOptions(input: GatherSuggestionInput): GatherOption
     // Essentials have no application scheme to read: EssentialApplication exists in the
     // types but is never fetched, and is meant for a future with many more essentials.
     // Section carries both; content carries digest only, since BlockEssentials.outline
-    // is still marked for future use.
+    // is still marked for future use. 'absorbed' is a third section-level essential and
+    // is deliberately absent here - see the note above.
     for (const key of ['digest', 'outline']) {
         if (!sectionEssentials.includes(key)) options.section.essentials.push(key);
     }

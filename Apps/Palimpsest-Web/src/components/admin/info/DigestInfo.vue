@@ -5,6 +5,17 @@
       <sl-badge variant="primary" pill>{{ digest.theme }}</sl-badge>
     </div>
 
+    <!-- Since the essentials pyramid, the five fields below mean one of two different
+         things, and only absorbed_at says which. -->
+    <div class="coverage" :class="{ 'coverage--absorbed': absorbed }">
+      <sl-icon :name="absorbed ? 'diagram-3' : 'file-text'"></sl-icon>
+      <span v-if="absorbed">
+        Covers this section and its subsections
+        <span class="coverage__stamp">· absorbed {{ absorbedStamp }}</span>
+      </span>
+      <span v-else>Covers this section only</span>
+    </div>
+
     <div class="summary-section">
       <div v-if="digest.brief_summary" class="summary-item">
         <label>Brief Summary</label>
@@ -29,11 +40,22 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { EssentialDigest } from '../../../types/library';
 
-defineProps<{
+const props = defineProps<{
   digest: EssentialDigest;
 }>();
+
+/**
+ * absorbed_at is the whole state: set, and the five prose fields stand for the subtree;
+ * null, and they describe this section alone. A payload from before the pyramid carries
+ * no such field at all, which reads the same as null.
+ */
+const absorbed = computed(() => !!props.digest.absorbed_at);
+
+const absorbedStamp = computed(() =>
+  props.digest.absorbed_at ? new Date(props.digest.absorbed_at).toLocaleString() : '');
 </script>
 
 <style scoped>
@@ -57,6 +79,23 @@ defineProps<{
   margin: 0;
   font-size: 1.1rem;
   font-weight: 600;
+}
+
+.coverage {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  color: var(--sl-color-neutral-500);
+  margin-bottom: 0.75rem;
+}
+
+.coverage--absorbed {
+  color: var(--sl-color-success-700);
+}
+
+.coverage__stamp {
+  color: var(--sl-color-neutral-400);
 }
 
 .summary-section {
