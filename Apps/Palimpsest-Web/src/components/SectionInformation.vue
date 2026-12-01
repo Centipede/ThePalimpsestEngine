@@ -23,7 +23,7 @@
           />
         </div>
         <div class="summary-info-record__tags">
-          <div v-for="(occurrences, facetPlural) in data.findings?.section_few || {}" :key="facetPlural" class="summary-info-record__tag-group">
+          <div v-for="[facetPlural, occurrences] in sectionFewGroups" :key="facetPlural" class="summary-info-record__tag-group">
             <span class="summary-info-record__tag-label">{{ getFacetLabel(facetPlural) }}:</span>
             <div class="summary-info-record__tag-list">
               <template v-for="occ in occurrences" :key="occ.id">
@@ -89,6 +89,7 @@ import { apiFetch } from '../api';
 import { useFacetsStore } from '../stores/facets';
 import DescriptorPopup from './descriptors/DescriptorPopup.vue';
 import { resolveDescriptor, hasNameRoleText, type ResolvedDescriptor } from '../utils/descriptors';
+import { facetOrderedEntries, byFindingName } from '../utils/findingOrder';
 
 const props = defineProps<{
   machineName: string;
@@ -170,14 +171,33 @@ function getFacetColor(facetPlural: string) {
   return facetColors[name] || 'var(--sl-color-neutral-600)';
 }
 
-const sectionOneDescriptors = computed<(ResolvedDescriptor & { key: string })[]>(() => {
-  if (!data.value || !data.value.findings?.section_one) return [];
+/**
+ * Reading the store inside the computeds below - rather than resolving the facets
+ * once up front - is what lets the order settle itself. On the props-driven path
+ * (SectionDetailView, TableOfContents) the findings can arrive before the facet list
+ * has loaded; Pinia tracks the read, so the strips re-sort as soon as it does.
+ */
+const facetByPlural = (name: string) => facetsStore.getFacetByPluralName(name);
 
-  return Object.entries(data.value.findings.section_one).flatMap(([facetPlural, occurrences]) => {
-    const descriptor = resolveDescriptor(getRenderMethod(facetPlural), occurrences[0]?.extracted_data);
-    return descriptor ? [{ key: facetPlural, ...descriptor }] : [];
-  });
-});
+const sectionOneDescriptors = computed<(ResolvedDescriptor & { key: string })[]>(() =>
+  facetOrderedEntries(data.value?.findings?.section_one, facetByPlural)
+    .flatMap(([facetPlural, occurrences]) => {
+      const descriptor = resolveDescriptor(getRenderMethod(facetPlural), occurrences[0]?.extracted_data);
+      return descriptor ? [{ key: facetPlural, ...descriptor }] : [];
+    }));
+
+/**
+ * The tag groups: lowest facet id first, each group's pills A-Z. Both orders are
+ * decided here because the payload carries neither - the buckets are JSON objects
+ * and the occurrences inside one arrive in whatever order they were extracted.
+ */
+const sectionFewGroups = computed<[string, FindingOccurrence[]][]>(() =>
+  facetOrderedEntries(data.value?.findings?.section_few, facetByPlural)
+    // Copy before sorting: `occurrences` may be the very array held by the parent -
+    // SectionDetailView passes `findings` straight down as a prop - and a computed
+    // must not reorder it underneath its owner.
+    .map(([facetPlural, occurrences]): [string, FindingOccurrence[]] =>
+      [facetPlural, [...occurrences].sort(byFindingName)]));
 
 // --- section_few: click a pill to see its extracted data ---------------------
 
