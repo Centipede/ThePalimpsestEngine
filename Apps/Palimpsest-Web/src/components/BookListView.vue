@@ -76,16 +76,26 @@
         </div>
       </div>
 
-      <div class="selector-column">
-        <div class="column-header">Books</div>
-        <BookSelector
-          v-model:selectedIds="selectedBookIds"
-          :author-ids="selectedAuthorIds"
-          mode="filter"
-        />
-      </div>
-
       <div class="book-list">
+        <div class="column-header">Books</div>
+
+        <!--
+          The same filter field the picking panels carry, in the same place, so the
+          list below it still lines up with the Topics list beside it. Here it
+          narrows the one list the reader is actually looking at.
+        -->
+        <sl-input
+          class="book-list__filter"
+          size="small"
+          placeholder="Filter books..."
+          clearable
+          :value="searchQuery"
+          @sl-input="searchQuery = selectValue($event)"
+          @sl-clear="searchQuery = ''"
+        >
+          <sl-icon name="search" slot="prefix"></sl-icon>
+        </sl-input>
+
         <p v-if="showLoading" class="book-list__status">Loading…</p>
         <p v-else-if="showError" class="book-list__status book-list__status--error">
           {{ error }}
@@ -172,7 +182,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, nextTick, ref, computed, watch } from 'vue';
+import { onMounted, nextTick, ref, computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { useLibraryStore } from '../stores/library';
@@ -181,6 +191,7 @@ import { useBookListUiState } from '../composables/useBookListUiState';
 import {
   bookAuthorIds,
   groupBooks,
+  matchesBookQuery,
   publishedYear,
   sortBooks,
   type GroupMode,
@@ -190,7 +201,6 @@ import { facetsForBook } from '../utils/bookFacets';
 import type { Book } from '../types/library';
 import TopicSelector from './corpus/panels/pickingpanels/TopicSelector.vue';
 import AuthorSelector from './corpus/panels/pickingpanels/AuthorSelector.vue';
-import BookSelector from './corpus/panels/pickingpanels/BookSelector.vue';
 
 const store = useLibraryStore();
 const facetsStore = useFacetsStore();
@@ -202,7 +212,7 @@ const {
 const {
   selectedTopicIds,
   selectedAuthorIds,
-  selectedBookIds,
+  searchQuery,
   groupMode,
   sortMode,
   sortDirection,
@@ -245,16 +255,16 @@ const impliedTopicIds = computed(() => {
 const filteredBooks = computed(() => {
   const topicIds = effectiveTopicIds.value;
   const authorIds = selectedAuthorIds.value;
-  const bookIds = selectedBookIds.value;
+  const query = searchQuery.value.trim();
 
-  if (topicIds.size === 0 && authorIds.length === 0 && bookIds.length === 0) {
+  if (topicIds.size === 0 && authorIds.length === 0 && query === '') {
     return store.books;
   }
 
   return store.books.filter(book =>
     (topicIds.size === 0 || book.topics?.some(topicId => topicIds.has(topicId))) &&
     (authorIds.length === 0 || bookAuthorIds(book).some(id => authorIds.includes(id))) &&
-    (bookIds.length === 0 || bookIds.includes(book.id))
+    matchesBookQuery(book, query, authorSearchNames(book))
   );
 });
 
@@ -279,6 +289,14 @@ function authorNames(book: Book): string {
   return bookAuthorIds(book).map(authorLabel).join(', ');
 }
 
+/** Both forms of every author's name, so the filter field matches either one. */
+function authorSearchNames(book: Book): string[] {
+  return bookAuthorIds(book).flatMap((id) => {
+    const author = store.getAuthorById(id);
+    return author ? [author.full_name, author.abbrev] : [];
+  });
+}
+
 const visibleGroups = computed(() =>
   groupBooks(filteredBooks.value, groupMode.value, {
     authorLabel,
@@ -295,7 +313,7 @@ const shownBookCount = computed(() => filteredBooks.value.length);
 const hasFilters = computed(() =>
   selectedTopicIds.value.length > 0 ||
   selectedAuthorIds.value.length > 0 ||
-  selectedBookIds.value.length > 0
+  searchQuery.value.trim().length > 0
 );
 
 const directionHint = computed(() => {
@@ -320,21 +338,6 @@ function thumbnailFor(book: Book): string {
 function facetsFor(book: Book) {
   return facetsForBook(book, facetsStore.getFacetById);
 }
-
-// Picking an author hides other authors' books in the Books column; drop any
-// picked book that is no longer visible there, so it cannot silently empty the list.
-watch(selectedAuthorIds, (authorIds) => {
-  if (authorIds.length === 0 || selectedBookIds.value.length === 0) return;
-
-  const stillVisible = selectedBookIds.value.filter((bookId) => {
-    const book = store.books.find(b => b.id === bookId);
-    return book ? bookAuthorIds(book).some(id => authorIds.includes(id)) : false;
-  });
-
-  if (stillVisible.length !== selectedBookIds.value.length) {
-    selectedBookIds.value = stillVisible;
-  }
-});
 
 onMounted(async () => {
   await Promise.all([
@@ -432,6 +435,10 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+}
+
+.book-list__filter {
+  width: 100%;
 }
 
 .book-list__scroller {
