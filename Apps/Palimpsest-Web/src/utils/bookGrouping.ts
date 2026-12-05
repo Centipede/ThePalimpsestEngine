@@ -77,6 +77,30 @@ export function bookAuthorIds(book: Book): number[] {
   return [...ids];
 }
 
+/**
+ * Case-insensitive substring match over the fields a reader can see in a book
+ * row: title, abbrev, machine name, published year and author names.
+ *
+ * Author names are passed in rather than looked up, so this file stays free of
+ * store access. An empty or blank query matches everything.
+ */
+export function matchesBookQuery(book: Book, query: string, authorNames: string[] = []): boolean {
+  const needle = query.toLowerCase().trim();
+  if (!needle) return true;
+
+  const fields = [
+    book.title,
+    book.abbrev,
+    book.machine_name,
+    publishedYear(book.published),
+    ...authorNames,
+  ];
+
+  // Each field is tested on its own, so a query can never match across a
+  // boundary between two of them.
+  return fields.some((field) => typeof field === 'string' && field.toLowerCase().includes(needle));
+}
+
 function bookTopicIds(book: Book): number[] {
   return Array.isArray(book.topics) ? book.topics : [];
 }

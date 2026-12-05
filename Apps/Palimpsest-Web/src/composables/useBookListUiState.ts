@@ -9,9 +9,9 @@ import {
 } from '../utils/bookGrouping';
 
 /**
- * Session-scoped UI state for the Study Home book list: which topics, authors
- * and books are picked as filters, how the list is grouped and ordered, and how
- * far it was scrolled.
+ * Session-scoped UI state for the Study Home book list: which topics and authors
+ * are picked as filters, what was typed into the list's own filter field, how the
+ * list is grouped and ordered, and how far it was scrolled.
  *
  * Kept in sessionStorage under a single consolidated key so that peeking into a
  * book and pressing back lands the reader exactly where they left off, while a
@@ -27,7 +27,7 @@ const STORAGE_KEY = 'palimpsest:study-home:book-list';
 interface BookListUiState {
   topics: number[];
   authors: number[];
-  books: number[];
+  query: string;
   group: GroupMode;
   sort: SortMode;
   direction: SortDirection;
@@ -37,9 +37,9 @@ interface BookListUiState {
 const EMPTY_STATE: BookListUiState = {
   topics: [],
   authors: [],
-  books: [],
+  query: '',
   group: 'author',
-  sort: 'published',
+  sort: 'title',
   direction: 'asc',
   scrollTop: 0,
 };
@@ -62,7 +62,7 @@ function readState(): BookListUiState {
     return {
       topics: numberArray(parsed.topics),
       authors: numberArray(parsed.authors),
-      books: numberArray(parsed.books),
+      query: typeof parsed.query === 'string' ? parsed.query : '',
       group: oneOf(parsed.group, GROUP_MODES, EMPTY_STATE.group),
       sort: oneOf(parsed.sort, SORT_MODES, EMPTY_STATE.sort),
       direction: oneOf(parsed.direction, SORT_DIRECTIONS, EMPTY_STATE.direction),
@@ -86,7 +86,7 @@ export function useBookListUiState() {
 
   const selectedTopicIds = ref<number[]>(stored.topics);
   const selectedAuthorIds = ref<number[]>(stored.authors);
-  const selectedBookIds = ref<number[]>(stored.books);
+  const searchQuery = ref<string>(stored.query);
 
   const groupMode = ref<GroupMode>(stored.group);
   const sortMode = ref<SortMode>(stored.sort);
@@ -96,13 +96,13 @@ export function useBookListUiState() {
   const initialScrollTop = stored.scrollTop;
 
   watch(
-    [selectedTopicIds, selectedAuthorIds, selectedBookIds, groupMode, sortMode, sortDirection],
+    [selectedTopicIds, selectedAuthorIds, searchQuery, groupMode, sortMode, sortDirection],
     () => {
       // A changed filter or ordering makes the old offset meaningless.
       writeState({
         topics: selectedTopicIds.value,
         authors: selectedAuthorIds.value,
-        books: selectedBookIds.value,
+        query: searchQuery.value,
         group: groupMode.value,
         sort: sortMode.value,
         direction: sortDirection.value,
@@ -144,13 +144,13 @@ export function useBookListUiState() {
   function clearSelections() {
     selectedTopicIds.value = [];
     selectedAuthorIds.value = [];
-    selectedBookIds.value = [];
+    searchQuery.value = '';
   }
 
   return {
     selectedTopicIds,
     selectedAuthorIds,
-    selectedBookIds,
+    searchQuery,
     groupMode,
     sortMode,
     sortDirection,

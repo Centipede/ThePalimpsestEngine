@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   bookAuthorIds,
   groupBooks,
+  matchesBookQuery,
   publishedYear,
   sortBooks,
   type BookGroup,
@@ -172,5 +173,51 @@ describe('publishedYear', () => {
 
   it('returns nothing for an empty value', () => {
     expect(publishedYear('')).toBe('');
+  });
+});
+
+describe('matchesBookQuery', () => {
+  const book = makeBook({
+    id: 1,
+    title: 'Verdens Kulturhistorie 2',
+    abbrev: 'VKH-2',
+    machine_name: 'verdens-kulturhistorie-2',
+    published: '1967-01-01',
+  });
+
+  it('matches everything on a blank query', () => {
+    expect(matchesBookQuery(book, '')).toBe(true);
+    expect(matchesBookQuery(book, '   ')).toBe(true);
+  });
+
+  it('matches the title, case-insensitively and trimmed', () => {
+    expect(matchesBookQuery(book, '  KULTUR ')).toBe(true);
+  });
+
+  it('matches the abbrev', () => {
+    expect(matchesBookQuery(book, 'vkh')).toBe(true);
+  });
+
+  it('matches the machine name', () => {
+    expect(matchesBookQuery(book, 'historie-2')).toBe(true);
+  });
+
+  it('matches the published year', () => {
+    expect(matchesBookQuery(book, '1967')).toBe(true);
+  });
+
+  it('matches a passed author name', () => {
+    expect(matchesBookQuery(book, 'durant', ['Will Durant', 'WD'])).toBe(true);
+    expect(matchesBookQuery(book, 'durant')).toBe(false);
+  });
+
+  it('refuses a query that spans two fields', () => {
+    expect(matchesBookQuery(book, '2 VKH')).toBe(false);
+  });
+
+  it('reports no match rather than throwing when fields are missing', () => {
+    const sparse = makeBook({ title: 'Untitled', abbrev: undefined, machine_name: undefined });
+    expect(matchesBookQuery(sparse, 'vkh')).toBe(false);
+    expect(matchesBookQuery(sparse, 'untitled')).toBe(true);
   });
 });
