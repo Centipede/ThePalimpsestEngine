@@ -1,0 +1,39 @@
+# Hand-maintained source. The lockfile beside it (requirements.txt) is what the
+# image installs, and it is generated from this file -- never resolved at build
+# time, which is the mistake the old stack made:
+#
+#     docker compose run --rm --no-deps api \
+#         pip-compile --generate-hashes --allow-unsafe requirements.in
+#
+# Django 6.0 rather than 6.1, for two reasons. The old production server actually
+# runs 6.0.8 (its own lockfile says 5.2.7, but its Dockerfile re-resolves at
+# build time, so that pin describes nothing) -- and during the shared-database
+# phase both Djangos work on one schema, so matching the major version removes a
+# class of question. Separately, django-ltree-2 declares support through 6.0 only.
+Django~=6.0.11
+
+djangorestframework
+
+# Topic.path is an ltree column. This is the one small, quiet dependency in the
+# set and the reason Django is held at 6.0; see the migration document's risks.
+django-ltree-2
+
+# [binary] so the image needs no compiler, no libpq-dev and no apt layer at all.
+psycopg[binary]
+
+# For Book.thumbnail_local (ImageField). Production uses django-resized on top of
+# this; the column is identical, so that extra dependency is not carried over.
+Pillow
+
+# The Vite dev server is a different origin during development. Same-origin in
+# the container, where nginx serves both the built app and the API.
+django-cors-headers
+
+# Actually installed and actually used, unlike its predecessor -- the old stack
+# shipped a gunicorn config file, never installed gunicorn, and ran
+# `manage.py runserver` in the container.
+gunicorn
+
+# So the regeneration command above works inside the container, with no Python
+# toolchain needed on the host.
+pip-tools

@@ -6,3 +6,21 @@ dist/
 /Apps/Palimpsest-Web/.idea
 /Apps/Palimpsest/static
 /.junie
+
+# --- Apps/Palimpsest (the backend stack) ---
+# Container environment and compose interpolation. The *.example files beside
+# these ARE committed; the real ones hold the secret key and the db password.
+/Apps/Palimpsest/.env
+/Apps/Palimpsest/docker/env/*.env
+
+# Uploaded book thumbnails, and the library JSON curled out of the old server.
+# The library is a private collection -- copyright is the whole reason this
+# system is single-tenant -- so the seed dump must never be committed.
+/Apps/Palimpsest/media/*
+!/Apps/Palimpsest/media/.gitkeep
+/Apps/Palimpsest/seed/*
+!/Apps/Palimpsest/seed/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]

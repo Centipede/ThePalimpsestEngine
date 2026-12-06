@@ -1,0 +1,92 @@
+# The Palimpsest stack.
+#
+# An explicit project name, because without one Compose derives it from the
+# directory -- and the old stack would then be liable to share container and
+# volume namespaces with this one. Port separation does not protect against that.
+name: palimpsest
+
+services:
+
+  # The database is in a PROFILE on purpose. In shared mode (pointing at the old
+  # production database) it must not come up at all, and an unused empty Postgres
+  # sitting beside the real one is exactly the sort of thing that gets written to
+  # by accident.
+  #
+  #   own DB:    docker compose --profile own-db up
+  #   shared DB: docker compose up            (no db service)
+  db:
+    profiles: ["own-db"]
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    env_file:
+      - docker/env/postgres.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data/
+    ports:
+      - "${DB_PORT:-20402}:5432"
+    healthcheck:
+      # $$ escapes Compose's own interpolation. A single $ would expand here and
+      # silently test the wrong user -- the healthcheck would then pass for the
+      # wrong reason.
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  api:
+    image: palimpsest-api
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+      args:
+        APP_UID: "${APP_UID:-9000}"
+        APP_GID: "${APP_GID:-9000}"
+    restart: unless-stopped
+    env_file:
+      - docker/env/postgres.env
+      - docker/env/django.env
+    volumes:
+      - ./server:/app
+      - django_static:/srv/django-static
+      - ./media:/srv/media
+      - ./seed:/srv/seed:ro
+    ports:
+      - "${API_PORT:-20401}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=4).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  web:
+    image: palimpsest-web
+    build:
+      context: .
+      dockerfile: docker/nginx.Dockerfile
+    restart: unless-stopped
+    environment:
+      # Selects docker/config/snippets/legacy-aliases-{0,1}.conf. 1 while the
+      # frontend still sends /testbooks and /teststudy paths; 0 to prove it does
+      # not any more.
+      LEGACY_ALIASES: "${LEGACY_ALIASES:-1}"
+      # Restricts envsubst to that one variable, so nginx's $uri, $host and the
+      # rest survive the template step.
+      NGINX_ENVSUBST_FILTER: "^LEGACY_ALIASES$$"
+    volumes:
+      # The Vite build output and the committed HTML shell. Two directories, by
+      # necessity: emptyOutDir wipes the first on every frontend build.
+      - ../Palimpsest/static:/srv/static:ro
+      - ./web:/srv/shell:ro
+      - django_static:/srv/django-static:ro
+      - ./media:/srv/media:ro
+    ports:
+      - "${WEB_PORT:-19297}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  django_static:

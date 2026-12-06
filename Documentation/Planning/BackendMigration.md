@@ -1,0 +1,959 @@
+# Backend Migration — bringing the server into this repository
+
+**Status: plan approved, not yet implemented. December 2026.**
+
+This document is the working brief for migrating the Palimpsest backend into this repository.
+It supersedes the "Backend Lock" constraint, which assumed the backend would stay external
+indefinitely. Read it before touching anything under `Apps/Palimpsest`.
+
+It is written to be picked up cold. Where a decision has already been made, it says so and gives
+the reason, so the reason does not have to be rediscovered. Where something is known to bite, it
+says that too.
+
+---
+
+## 1. Why this is happening, and the constraints
+
+Palimpsest becomes a **household-specific service** — PostgreSQL + Django + Vue, possibly mobile
+clients later. **Copyright law is what caps it**, not scaling: household yes, multi-user no. Even
+in a teaching setting, the restrictions do not permit sharing summaries and study material to the
+degree this system produces them. No sharing features, no multi-tenancy.
+
+Consequences that follow directly from that:
+
+- **Library and study are not two servers.** That idea is retired. It only ever made sense as a
+  sharing architecture, and sharing is the one thing Palimpsest must not encourage. The URLs
+  unify under one host.
+- **A Rust gateway was considered and dropped.** `Documentation/Planning/Architecture.md` raises
+  Rust conditionally ("if Django/DRF/PostgreSQL cannot provide sufficient performance"). That
+  condition has not been tested, let alone met. Django serves the API. If the question is revisited,
+  nothing here forecloses it.
+- The old docker stack **keeps running** and is not modified. Only the endpoints that current
+  frontend functionality actually needs get migrated.
+
+Naming decided: the Django project package is **`service`**; the library app is **`vault`**
+(replacing `testbooks`); the study app is **`study`** (replacing `teststudy`). Nothing is called
+"test" anything.
+
+### The non-negotiable constraint
+
+**The Vue frontend is in daily production use by one person.** Every step must leave it working, and
+every step must be revertible in one line. The frontend's own `README.md` and `.env.local` are the
+switch; no `.vue` file, store, composable or test changes in the first milestone.
+
+---
+
+## 2. The three database phases
+
+This is the spine of the whole migration. One Django codebase, one environment variable, three
+phases.
+
+| | `PALIMPSEST_DB_MODE` | Database | Migrations | Purpose |
+|---|---|---|---|---|
+| **A** | `own` | New Docker Postgres, empty | Run normally | Build and test the stack safely. Seeded from a JSON dump. |
+| **B** | `shared` | **The old production Postgres** | **Blocked entirely** | Live production data. Both Djangos run against one database. |
+| **C** | `own` | New Docker Postgres, restored from a production `pg_dump` | Run normally | The old stack is retired. |
+
+Phase C needs **no code change at all** — restore the dump into the new volume, set the mode back
+to `own`. Phase B is what makes the whole approach work, and it is also the only genuinely dangerous
+part of this plan.
+
+### What makes phase B possible
+
+Verified against the old project's migrations: there are **no `db_table` overrides anywhere** and the
+app labels are plain `testbooks` / `teststudy`. So the live tables are exactly:
+
+```
+testbooks_author   testbooks_book   testbooks_topic
+testbooks_book_topics   testbooks_book_by_authors
+```
+
+If the new `vault` models declare those as their `db_table`, **the same code serves a fresh empty
+database and the live production one.** Clean Python names, legacy table names.
+
+```python
+class Book(models.Model):
+    ...
+    topics     = models.ManyToManyField(Topic,  blank=True, related_name='books',
+                                        db_table='testbooks_book_topics')
+    by_authors = models.ManyToManyField(Author, blank=True, related_name='books_authored',
+                                        db_table='testbooks_book_by_authors')
+
+    class Meta:
+        # The production database still belongs to the old Django too. Keeping its table
+        # names is what lets this app read live data during the transition. Renamed to
+        # vault_* with AlterModelTable once the old stack is retired - see phase C.
+        db_table = 'testbooks_book'
+```
+
+`managed` stays `True` throughout, so phases A and C get real migrations. Phase B is protected by a
+router, **not** by `managed = False` and **not** by an env-dependent `Meta` — the latter would make
+`makemigrations` emit different output depending on the environment it ran in, which is its own
+disaster.
+
+**Column compatibility is verified.** The new `Book` is a strict column *subset* of
+`testbooks_book`, and every column it omits (`by_author1_id`, `by_author2_id`, `by_author3_id`,
+`link_sr_workspace_id`) is nullable. So reads, updates **and inserts** all work against the live
+table. There is no omitted-but-required column.
+
+### Phase B safety — three independent layers
+
+The other end of that connection is a production database holding a hand-curated library. One layer
+is not enough.
+
+1. **A `migrate` command that refuses.** `service/management/commands/migrate.py` subclasses
+   Django's `migrate` and raises `CommandError` whenever `PALIMPSEST_DB_MODE == 'shared'` —
+   regardless of flags, because `--fake` is exactly what someone reaches for to make the error go
+   away and is the most damaging option available. Django resolves management commands by scanning
+   `INSTALLED_APPS` in reverse, and `service` is listed after `django.contrib.*`, so this shadows
+   the built-in. (`service` carries no models; it is installed only so the command is found.)
+
+   > **Do not use a database router's `allow_migrate()` for this.** It was the first thing tried
+   > here, and it is actively dangerous. Returning `False` does not prevent a migration: Django
+   > skips the schema operations but **still writes the row to `django_migrations`**. Verified on an
+   > empty database — every migration printed `Applying ... OK`, and exactly one table existed
+   > afterwards (`django_migrations` itself). A later `migrate` in `own` mode then died with
+   > `relation "django_content_type" does not exist`, because the recorded history never happened.
+   > Against production it would have inserted a `vault.0001_initial` row: both a write to a
+   > database we are only a guest in, and precisely the corruption phase C depends on avoiding.
+   > The router turns the one unrecoverable mistake into the *default* behaviour.
+2. **The entrypoint skips `migrate`** in shared mode, and prints why.
+3. **A read-only Postgres role for the first confidence pass.** `SELECT` only. The strongest
+   available guarantee that looking cannot break anything.
+
+> **Hard rule: never try to force `migrate` against the production database.**
+> `migrate vault --fake` would mark the app applied and corrupt the migration state that phase C
+> depends on. The guard above refuses it; do not route around the guard.
+
+Two expected, temporary consequences of the read-only role — neither is a bug:
+
+- **Django's admin cannot log in** (it writes `django_session`). Use the old server's admin during
+  the read-only pass.
+- `updateBook()` PATCH (`src/stores/library.ts:182`) returns 500. That it fails *confirms* the role
+  is read-only.
+
+When confidence is there, grant write on the five `testbooks_*` tables and `django_session`. **Do
+not grant DDL.**
+
+### Phase B also requires freezing the old side
+
+Nothing here assumes the old Django stops writing — that is the point. But a **schema** change on
+the old side (a new NOT NULL column without a default on `testbooks_book`) would break inserts from
+the new Django. Freeze old-side migrations for the duration of phase B.
+
+### The end state
+
+Once the old Django is switched off for good, one `migrations.AlterModelTable` per model renames
+everything to `vault_*` in a single step with no data movement. Write it then, not before.
+
+---
+
+## 3. Keeping the frontend untouched: rewrite the prefix in the proxy
+
+The frontend holds **66 hardcoded `/testbooks/api/v1/...` and `/teststudy/api/v1/...` strings across
+29 files**, only 6 of them centralised in `src/api/*.ts`. The other 60 are inline in stores,
+composables, views and components, and 5 are baked into test assertions. Rewriting them now would be
+a 29-file diff landed into a production app, for no functional gain.
+
+**All 50 unique URL literals map by pure prefix substitution.** Every one is
+`/testbooks/api/v1/<rest>` or `/teststudy/api/v1/<rest>`, with no exceptions — no path needs
+reordering, none carries the version segment elsewhere. So a prefix rewrite in the **proxy layer** is
+sufficient, and Django never needs to know the legacy scheme existed.
+
+```
+Browser         →  /testbooks/api/v1/book/
+Vite dev proxy  →  rewrite → /api/vault/book/  →  new Django
+  (or nginx)    →  rewrite → /api/vault/book/  →  new Django
+Django urls.py  →  path('api/vault/', include('vault.urls'))   ← the ONLY mount
+```
+
+Why this beats mounting the legacy paths inside Django:
+
+- One URL tree. No duplicated DRF `api-root`, no instance-namespace juggling, no risk of `reverse()`
+  resolving to a legacy path.
+- **`grep -r testbooks server/` returns zero hits.** The new backend is born clean and cannot grow a
+  dependency on the legacy scheme.
+- The shim lives in the same two files that already encode "which server am I talking to" —
+  `vite.config.ts` and `nginx.conf`. The switch and the shim are the *same mechanism*, so they are
+  deleted together.
+- It forces the canonical scheme to be the real one from day 0. With a double mount you can build
+  and test something that only works on the legacy path and never notice.
+
+### Canonical URL scheme
+
+`/api/vault/...` and `/api/study/...`. **No `/v1/` segment** — dropped deliberately: this is a fluid
+single-household project, the API changes anyway, and the version segment has never earned its keep.
+Resource names stay **singular** (`author`, `topic`, `book`) to match what the frontend already
+sends.
+
+### The switch
+
+`Apps/Palimpsest-Web/vite.config.ts`, proxy block only:
+
+- `const which = process.env.API_SERVER ?? env.API_SERVER ?? 'old'`. `loadEnv` reads only `.env*`
+  files, never `process.env`; reading both gives a file default *and* a per-invocation override, so
+  `API_SERVER=new npm run dev` works with zero file edits and plain `npm run dev` is always the old
+  server.
+- `/testbooks` → new target **with** `rewrite: p => p.replace(/^\/testbooks\/api\/v1/, '/api/vault')`,
+  applied **only when `which === 'new'`**. Against the old server there must be no rewrite.
+- `/teststudy` → the same, to `/api/study`.
+- `/api` → new target, no rewrite. Lets you curl canonical routes through the dev server, and means
+  the eventual frontend sweep needs no further config change.
+- **`/admin` is deliberately NOT proxied.** The Vue router owns `/admin` plus four child
+  routes (`facets`, `facets/:id`, `findings`, `topic-assignments`), so proxying it would make the
+  app's own staff screens unreachable in development. Django's admin is mounted at
+  **`/django-admin/`** instead — the Vue app is in production use, so Django's admin is the one
+  that moved — and is reached on the stack's own ports.
+- **`/media` → always the old server, never flips.** See below.
+- `TESTSERVER_HOST`/`TESTSERVER_PORT` keep their current meaning as the fallback, so an existing
+  `.env.local` with no `API_SERVER` line behaves **exactly as it does today**. The revert is deleting
+  one line.
+- Add `"dev:new": "API_SERVER=new vite"` and `"dev:old": "API_SERVER=old vite"` to `package.json`.
+
+nginx side — one `location` per legacy prefix doing `rewrite ... last`, which restarts location
+matching and lands in the single `location /api/` block, so proxy directives exist in exactly one
+place:
+
+```nginx
+location /testbooks/api/v1/ { rewrite ^/testbooks/api/v1/(.*)$ /api/vault/$1 last; }
+location /teststudy/api/v1/ { rewrite ^/teststudy/api/v1/(.*)$ /api/study/$1 last; }
+```
+
+The kill switch uses the nginx image's own `envsubst` template step: the config is a
+`default.conf.template` ending in
+`include /etc/nginx/snippets/legacy-aliases-${LEGACY_ALIASES}.conf;`, with two such files —
+`legacy-aliases-1.conf` holding the rewrites and `legacy-aliases-0.conf` deliberately empty. So
+`LEGACY_ALIASES=0` swaps in nothing, and running the app that way is a **test** that the frontend
+sweep is complete: if nothing 404s, the aliases are provably dead.
+
+`NGINX_ENVSUBST_FILTER=^LEGACY_ALIASES$` restricts substitution to that one variable — without the
+filter, envsubst would eat nginx's own `$uri`, `$host` and `$1`.
+
+### `/media/` must not flip
+
+`thumbnail_local` points into `/media/`. Flip the whole proxy and every thumbnail 404s, and Study
+Home looks broken for a reason that has nothing to do with the migration. Keep `/media` on the old
+server permanently; it costs nothing and saves copying the image tree. When the built app needs to
+stand alone, do a one-time read-only `rsync` of the old media tree into `Apps/Palimpsest/media/` —
+**do not** put a fallback-proxy to the old host into a committed nginx config.
+
+### Two affordances that make progress legible
+
+- **`X-Palimpsest-Backend: vault` response header** (`service/middleware.py`, ~10 lines, plus the
+  git SHA from an env var). The old server has no such header, so its presence *is* the flip proof —
+  one glance at the Network tab, zero changes to the Vue app. This is the single best affordance in
+  the plan.
+- **A `501` "not migrated" catch-all** at the end of `vault/urls.py` and `study/urls.py`, returning
+  `{"error": "not migrated: <path>"}` instead of Django's HTML 404. Then "how far has the migration
+  got" is visible in DevTools instead of indistinguishable from a routing bug.
+
+### If a path ever stops mapping by prefix
+
+Fallback only: a single `urls.py` included twice **with distinct instance namespaces** — never a bare
+double `include()`, which registers duplicate URL *names* so `reverse()` resolves to the last one
+defined, and DRF's `APIRootView` and any `HyperlinkedRelatedField` would then emit legacy URLs from
+the canonical mount.
+
+```python
+path('api/vault/',        include(('vault.urls', 'vault'), namespace='vault')),
+path('testbooks/api/v1/', include(('vault.urls', 'vault'), namespace='vault-legacy')),
+```
+
+---
+
+## 4. Payload compatibility: stub almost nothing
+
+The instinct is to stub missing fields so the payload shape matches. In this codebase that is mostly
+wrong, for two verified reasons:
+
+1. **TypeScript never validates these payloads.** Every fetch ends in `await res.json()` (type
+   `any`) assigned to `Book[]`. A missing field declared "required" in `types/library.ts` is neither a
+   compile error nor a runtime error. "The TS type says required" is **not** a reason to stub.
+2. **Almost nothing is read without a guard.**
+
+| Field | Read at runtime? | Guarded? | Verdict |
+|---|---|---|---|
+| `id`, `machine_name`, `abbrev` | yes | n/a | must be real |
+| `title` | `bookGrouping.ts:102` `a.title.localeCompare(...)` | **unguarded** | must be real, non-blank |
+| `published` | yes | `if (!value) return ''` | real |
+| `thumbnail_url` / `thumbnail_local` | `BookListView.vue:335`, `SearchHitItem.vue:118` | `\|\|` chain | real |
+| `by_author` | `stores/library.ts:38` | `\|\| null` | **real — required** |
+| `by_authors` | yes | `Array.isArray` | real |
+| `topics` | `BookListView.vue:152,265` | `?.`, `Array.isArray` | real |
+| `authors`, `organizations`, `physical_properties` | **never** | — | real columns; come along free |
+| `facet_applications_cascaded` | 3 sites: `bookFacets.ts:22`, `useFacetExpectations.ts:40`, `SectionDetailView.vue:687` | **all three `?? []`** | the one stub candidate |
+| `facet_applications` (on `Book` *and* `Topic`) | **never, anywhere** | — | omit, no stub |
+| `page_ranges`, `link_sr_workspace` | never — **not even in the TS type** | — | omit, no stub |
+| `question_answers`, `conversations`, `studynotes` | optional in TS | — | omit; they belong to `study` |
+| `by_author1/2/3` | `bookGrouping.ts:70`, `SectionDetailView.vue:829-831` | `typeof` / `if` | **change the frontend** — see below |
+
+`published` **is** a real `DateField(null=True)` in production (model and migration agree), so no
+decision is needed there. The `value.slice(0, 4)` fallback in `publishedYear()` is defensive frontend
+code, not evidence of dirty data.
+
+### Drop `by_author1/2/3` from the frontend first
+
+This is the one place to edit the Vue app rather than stub the backend, and the reason is sequencing:
+
+> **A frontend change that only *deletes reads* of legacy fields is backward-compatible with the old
+> server.** The old server keeps sending `by_author1/2/3`; the frontend simply stops looking. So it
+> can land first, bake in daily production use for a week, and then the new serializer has nothing to
+> stub.
+
+Four mechanical files, all deletions:
+
+- `src/types/library.ts:36-38` — drop three lines, and the "quartet" sentence from the `by_authors`
+  docstring at 40-43.
+- `src/utils/bookGrouping.ts:62-76` — `bookAuthorIds` fallback becomes `[book.by_author]`. **Keep**
+  the `typeof id === 'number' && id > 0` filter and the dedupe `Set`; both are still load-bearing.
+- `src/components/SectionDetailView.vue:829-831` — drop three `if` lines.
+- `src/utils/bookGrouping.test.ts:18-20, 44-57` — fixture fields, and two tests get rewritten.
+
+Not carrying `by_author1/2/3` into `vault` is the point of a rewrite; `by_authors` is the real
+relation and the frontend already prefers it.
+
+### Quarantine every compatibility lie in one file
+
+`server/vault/compat.py` holds, and is the **only** place that holds:
+
+- the constant `facet_applications_cascaded` field, if taken,
+- a `FacetQueryStubView` returning a literal `[]`,
+- the `501` not-migrated catch-all,
+- a module docstring listing exactly what each stub stands in for and what will replace it.
+
+**Deleting that one file is the end of the migration.** The file *is* the TODO list — far better than
+TODO comments scattered across `serializers.py`, `views.py` and `models.py`, which outlive their
+truth.
+
+### The `/facet-query/` 404
+
+`BookListView.vue:347` calls `facetsStore.fetchFacetQueries()` on Study Home mount. On the new server
+that 404s. The store catches it (`stores/facets.ts:44-52`) into its **own** `error`, and
+`BookListView`'s `showError` reads the **library** store's error (`:229`) — so the screen still
+renders correctly. You get a console line and no facet chips.
+
+Serve `[]` from `vault/compat.py` as a 4-line `APIView`. It keeps Study Home clean, and because it
+lives in the quarantine file it cannot be mistaken for real functionality. **Do not create a
+`FacetQuery` model to solve this.**
+
+### Serializer and viewset discipline
+
+- **Explicit `fields = [...]`, never `'__all__'`.** `__all__` is exactly why the old payload grew to
+  23 fields and why "we dropped a model" became a frontend-visible event.
+- **No `ordering` in `Book.Meta`.** The old `Meta.ordering = ['by_author__abbrev', 'abbrev']` forces
+  a LEFT JOIN on *every* `Book` query and surprises `.values_list().distinct()`. Put it on the
+  viewset: `.order_by('by_author__abbrev', 'published', 'abbrev')` with `select_related('by_author')`
+  and `prefetch_related('topics', 'by_authors')`. Same payload order, clean model.
+- **Pagination**: set `DEFAULT_PAGINATION_CLASS = 'rest_framework.pagination.LimitOffsetPagination'`
+  and leave `PAGE_SIZE` unset. With `default_limit = None`, `paginate_queryset` returns `None` when
+  no `limit` param is present, yielding a **bare JSON array** — the old contract, which
+  `stores/library.ts` depends on (it assigns `await res.json()` straight to `this.books`), and which
+  `readPage` in `src/api/http.ts` already handles both ways.
+- **`BookViewSet.lookup_field = 'machine_name'`**, `lookup_url_kwarg = 'bookmn'`,
+  `lookup_value_regex = r'[-\w]+'`. The frontend calls `/book/<machine_name>/`, never by pk. Default
+  DRF routing gives pk lookup and `BookDetailView` 404s instantly.
+- Keep `ModelViewSet`, not read-only, so `updateBook()`'s PATCH keeps working.
+- **Verify the old server's permission posture rather than guessing**: curl an old library endpoint
+  with no token. If it 401s, use `IsAuthenticated`; if it 200s, reads need `AllowAny`.
+
+### `?tree=1` on topics — two specifics
+
+- It must return **root topics only**, with children nested. `stores/library.ts:53-74` treats
+  `state.topics` as roots and recurses; return all topics flat-with-children and every node is
+  visited once per ancestor, so `flattenedTopics` duplicates massively. **This does not error** — it
+  is caught only by comparing response lengths.
+- `django_ltree`'s `TreeModel` derives ancestry from the `path` label-path, not a `parent` FK, so
+  `parent` must be computed. **Do not** write a recursive serializer calling `.children()` per node —
+  that is N queries on every Study Home load. Fetch all topics in one query and assemble the tree in
+  Python keyed on `path`; about 15 lines, O(1) queries.
+
+### No custom user model
+
+An empty `AbstractUser` subclass is normally the right day-0 insurance. **The shared-database
+requirement kills it.** The production database has `auth_user` with the real account and
+`authtoken_token` rows keyed to `auth_user.id`. A custom user model means a new table, so in phase B
+it would find no users and **every existing token would stop working** — losing the single best proof
+that phase B is correct.
+
+So: the default `django.contrib.auth` user. Nothing in the `vault` slice references a user anyway.
+Phase C is the moment to reconsider.
+
+Keep the indirection, though, so that reconsideration stays cheap:
+
+- **In model field declarations: `settings.AUTH_USER_MODEL`** (a string — `get_user_model()` at
+  import time causes app-loading order problems).
+- **In views, serializers, management commands and tests: `get_user_model()`**, never
+  `from django.contrib.auth.models import User`.
+
+---
+
+## 5. Layout
+
+```
+Apps/Palimpsest/
+├── docker-compose.yml           # name: palimpsest  <- see risk 7
+├── .env.example                 # Compose interpolation ONLY (ports, project name)
+├── .dockerignore
+├── README.md                    # the runbook: up / down / seed / flip / revert
+├── docker/
+│   ├── Dockerfile.api
+│   ├── entrypoint.sh
+│   ├── config/
+│   │   ├── nginx.conf
+│   │   └── snippets/
+│   │       ├── proxy.conf             shared proxy_set_header + timeouts
+│   │       └── legacy-aliases.conf    the two rewrites, separately deletable
+│   └── env/
+│       ├── postgres.env.example
+│       └── django.env.example
+├── server/                      # bind-mounted to /app
+│   ├── manage.py
+│   ├── requirements.in
+│   ├── requirements.txt         # committed, hash-pinned
+│   ├── service/
+│   │   ├── settings.py
+│   │   ├── env.py               strict env readers
+│   │   ├── management/commands/migrate.py   the phase-B migration guard
+│   │   ├── middleware.py        X-Palimpsest-Backend stamp
+│   │   ├── urls.py
+│   │   ├── wsgi.py / asgi.py
+│   │   └── gunicorn.conf.py
+│   ├── vault/
+│   │   ├── models.py  serializers.py  views.py  urls.py  admin.py
+│   │   ├── compat.py            every stub, nothing else; delete at the end
+│   │   ├── migrations/0001_initial.py
+│   │   └── management/commands/import_old_library.py
+│   └── study/                   apps.py, models.py, urls.py (empty urlpatterns)
+├── web/
+│   └── index.html               committed SPA shell — outside static/ by necessity
+├── static/                      gitignored, Vite output (already in .gitignore)
+├── media/                       gitignored
+└── seed/                        gitignored — the owner's curled library JSON
+```
+
+`.gitignore` additions (the root file already has `/Apps/Palimpsest/static`):
+
+```
+/Apps/Palimpsest/.env
+/Apps/Palimpsest/docker/env/*.env
+/Apps/Palimpsest/media/
+/Apps/Palimpsest/seed/
+```
+
+Commit `seed/.gitkeep`. **The seed JSON must never be committed** — it is the owner's private
+collection, and copyright is the stated reason this system is single-tenant.
+
+### Two env mechanisms, do not conflate them
+
+`Apps/Palimpsest/.env` is read by **Docker Compose** for `${VAR}` interpolation in
+`docker-compose.yml`. `docker/env/*.env` are passed to containers via `env_file:`. Different
+mechanisms.
+
+**Do not install `python-dotenv` and do not load any `.env` inside Django.** In the old project,
+`.env` was loaded with `override=True` and silently beat the compose `env_file` values — a genuinely
+costly bug. Compose is the single source of container environment.
+
+### `web/index.html`
+
+The build emits **no html of its own**: `rollupOptions.input` replaces the default html input, so
+the output is only `palimpsest-web.js`, `palimpsest-web.css`, `shoelace.js`, `shoelace.css` and
+`logos/`. Copy `Apps/Palimpsest-Web/index.html` and swap the dev-only `/src/main.ts` script for:
+
+```html
+<link rel="stylesheet" href="/shoelace.css">
+<link rel="stylesheet" href="/palimpsest-web.css">
+<script type="module" src="/shoelace.js"></script>
+<script type="module" src="/palimpsest-web.js"></script>
+```
+
+Keep `<div id="app">` (`main.ts` mounts `#app`) and keep the inline pre-paint theme script
+**verbatim** — it is why there is no light-theme flash, and it carries a "keep in sync with
+`src/stores/theme.ts`" note that must survive the copy. Also fix the already-broken
+`href="/public/favicon.svg"`; `Apps/Palimpsest-Web/public/` contains only `logos/`.
+
+It lives **outside `static/`** because `vite.config.ts` sets `emptyOutDir: true` on
+`outDir: '../Palimpsest/static'` — every frontend build wipes that directory. Nothing hand-written
+may ever live there.
+
+No asset-base-path problem with Shoelace: `src/shoelace.ts:41` calls
+`setBasePath('https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/dist')`, so its icons come
+from the CDN.
+
+---
+
+## 6. nginx
+
+```nginx
+server {
+    listen 80;
+    server_name _;
+    client_max_body_size 64m;
+
+    # --- the SPA at / ---------------------------------------------------
+    location / {
+        root /srv/static;              # Vite build output
+        try_files $uri @shell;
+        add_header Cache-Control "no-cache";
+    }
+    location @shell {
+        root /srv/shell;               # the committed web/index.html
+        try_files /index.html =404;
+    }
+
+    # --- Django ---------------------------------------------------------
+    location /api/  { include /etc/nginx/snippets/proxy.conf; proxy_pass http://api_upstream; }
+    # A mistyped /api without the slash would otherwise fall through to @shell
+    # and answer 200 with the whole app.
+    location = /api { return 404; }
+
+    # /django-admin/, NOT /admin/ -- the Vue router owns /admin.
+    location /django-admin/ { include /etc/nginx/snippets/proxy.conf; proxy_pass http://api_upstream; }
+
+    location /django-static/ { alias /srv/django-static/; access_log off; expires 1h; }
+    location /media/         { alias /srv/media/; access_log off; }
+
+    # Delete this include, and the file it names, with the frontend's URLs.
+    include /etc/nginx/snippets/legacy-aliases-${LEGACY_ALIASES}.conf;
+}
+```
+
+**The two-root trick is the non-obvious part.** The SPA must be served at `/` — the router is
+`createWebHistory()` with no base, and `/logos/palimpsest-menu-icon.svg` is referenced at the site
+root in `NavBar.vue:7`, `StudyHome.vue:12` and `StudyWorkspaceView.vue:71`. But `index.html` and the
+build output are two *different* directories, because `emptyOutDir` would wipe the shell if it lived
+in `static/`, and a single `root` cannot cover both. The named-location `@shell` fallback does both
+jobs at once: nginx tries the real file in `/srv/static` first (so `/palimpsest-web.js`,
+`/shoelace.css`, `/logos/*` resolve from the build), and anything that is not a file falls through to
+the shell — which is simultaneously the SPA deep-link fallback.
+
+**`STATIC_URL = '/django-static/'` is load-bearing.** Django's `collectstatic` output (admin CSS, DRF
+browsable-API assets) must not be reachable from `/`, where the Vue build lives — and must not be
+`/static/` either, since `Apps/Palimpsest/static/` *is* the Vue build directory and the name
+collision would be permanently confusing. nginx serves it via `alias` from a shared named volume,
+mounted read-only. Django never serves it and `whitenoise` is unnecessary.
+
+`snippets/proxy.conf`:
+
+```nginx
+proxy_set_header Host              $host;
+proxy_set_header X-Real-IP         $remote_addr;
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_http_version 1.1;
+proxy_connect_timeout 75s;
+proxy_send_timeout    600s;
+proxy_read_timeout    600s;   # LLM endpoints are slow and synchronous
+```
+
+Milestone 1 has no slow endpoints, but set 600s now — the lesson from the old stack is already paid
+for, and `study` will need it.
+
+Minor: `location /api/` is a prefix match and beats `location /`, so there is no shadowing. But a
+mistyped `/api` without the trailing slash falls through to `@shell` and returns the SPA with a 200.
+Add `location = /api { return 404; }` if that matters.
+
+---
+
+## 7. docker-compose
+
+### Ports — "old + 100"
+
+The old stack occupies 19197, 20301, 20302, 5672, 15672, 5555.
+
+| Service | Host | Container |
+|---|---|---|
+| nginx (`web`) | **19297** | 80 |
+| Django (`api`) | **20401** | 8000 |
+| Postgres (`db`) | **20402** | 5432 |
+
+All three live in `Apps/Palimpsest/.env` as `WEB_PORT` / `API_PORT` / `DB_PORT` and interpolate into
+`docker-compose.yml`. Publishing the Django port keeps "is it nginx or is it Django?" a five-second
+question. Postgres is published per the decision that the environment is safe.
+
+No rabbitmq, no flower, no celery. Nothing in the old code's request path ever dispatched a task —
+`grep` for `.delay(` / `apply_async` across the old apps returns **zero** hits. The worker only
+polled DB rows for background enrichment, which is not in this milestone.
+
+### Services
+
+**`db`** — `image: pgvector/pgvector:pg17` used directly (no one-line wrapper Dockerfile like the old
+stack had). Volume `palimpsest-pgdata:/var/lib/postgresql/data`. Healthcheck:
+
+```yaml
+test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+interval: 5s
+timeout: 5s
+retries: 20
+start_period: 20s
+```
+
+Note the `$$` escaping — Compose interpolates `$` itself, and a single `$` makes the healthcheck
+silently test the wrong user. The old stack had **no healthchecks at all**, only start-order
+`depends_on`.
+
+**Put `db` in a Compose profile** (`--profile own-db`). In phase B the database is not in this compose
+file at all, and this stops an unused empty Postgres sitting there during the transition.
+
+**`api`** — builds `docker/Dockerfile.api`; `env_file` both env files; mounts `./server:/app`,
+`palimpsest-djangostatic:/srv/django-static`, `./media:/srv/media`, `./seed:/srv/seed:ro`;
+`depends_on: {db: {condition: service_healthy}}`.
+
+**`web`** — `nginx:1.27-alpine`; mounts the config and snippets read-only, `../Palimpsest/static:/srv/static:ro`,
+`./web:/srv/shell:ro`, the django-static volume read-only, and `./media:/srv/media:ro`.
+
+Give built services explicit `image:` names, so nothing depends on the compose project directory name
+the way the old stack's worker service did (it relied on an implicitly-named image tag with
+`pull_policy: never`).
+
+`STATIC_ROOT` goes in the named volume `palimpsest-djangostatic`, not `./server/collected-static`, so
+`collectstatic` does not pollute the bind-mounted source tree.
+
+### Entrypoint
+
+The old stack had none — it installed `netcat-openbsd` as if one were planned, then never wrote it.
+
+```sh
+#!/bin/sh
+set -eu
+
+# Bounded wait. Belt and braces alongside condition: service_healthy - the Postgres
+# image's first boot runs initdb, briefly accepts connections, then restarts, and
+# service_healthy can hand you that window. Fail loudly after ~60s.
+#   (a short python psycopg.connect probe; do NOT install postgresql-client into the
+#    python image just to get pg_isready)
+
+if [ "${PALIMPSEST_DB_MODE}" = "shared" ]; then
+  echo "DB mode 'shared': pointing at the old production database."
+  echo "Skipping migrate. This database belongs to the old Django too."
+else
+  python manage.py migrate --noinput
+fi
+
+python manage.py collectstatic --noinput
+[ "${DJANGO_DEBUG}" = "0" ] && python manage.py check --deploy --fail-level ERROR
+exec "$@"
+```
+
+Migrate-on-boot is right for a single-instance personal stack; it is only dangerous with replicas.
+Serve mode is one env knob, `DJANGO_SERVE=runserver|gunicorn`, read in the entrypoint — one fewer
+file than a `docker-compose.override.yml`.
+
+**Install gunicorn for real and actually use it.** The old project's "gunicorn config present,
+gunicorn not installed, `CMD` running `runserver`" is precisely the failure to avoid: a config file
+that looks authoritative and has never once executed. `gunicorn` in `requirements.in`,
+`gunicorn.conf.py` beside `settings.py`, `DJANGO_SERVE=gunicorn` the default.
+
+---
+
+## 8. Versions and dependency pinning
+
+Python **3.13**, Django **~=6.0.11**, DRF **3.18**, `django-ltree-2`, `psycopg[binary]`, `gunicorn`.
+
+**Django 6.0, not 5.2 LTS and not 6.1**, for two concrete reasons:
+
+- **Production actually runs Django 6.0.8.** Its committed `requirements.txt` pins 5.2.7, but the old
+  Dockerfile copies only `requirements.in` and runs `pip-compile` *at build time* — so the lockfile
+  is decorative. Migration `0060_book_by_authors.py` is stamped "Generated by Django 6.0.8". In phase
+  B both Djangos share one schema, so matching the major version removes a whole class of question.
+  **Worth knowing: the old project's pins do not describe the old project.**
+- `django-ltree-2`, which `Topic` needs for its ltree `path`, declares support through **6.0 only**.
+  6.1 is released but unsupported by that package.
+
+### The rule: the Docker build never resolves dependencies
+
+```dockerfile
+FROM python:3.13-slim-bookworm
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY server/requirements.txt /tmp/requirements.txt
+RUN pip install --require-hashes -r /tmp/requirements.txt
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["gunicorn", "-c", "service/gunicorn.conf.py", "service.wsgi:application"]
+```
+
+Three things make this reproducible where the old one was not:
+
+1. **`requirements.txt` is committed**, generated by `pip-compile --generate-hashes requirements.in`.
+   The build copies only `requirements.txt` and fails loudly if it is missing, rather than silently
+   re-resolving. Regenerate with
+   `docker compose run --rm --no-deps api pip-compile --generate-hashes requirements.in`, so the host
+   needs no Python toolchain and the output lands in the bind mount.
+2. **`--require-hashes`** makes pip refuse anything not fully pinned with a hash — turning "a
+   transitive dep got yanked" from a mystery into a build error.
+3. **`psycopg[binary]`**, not `psycopg2`. No `libpq-dev`, no `gcc`, **no `apt-get` layer at all**. The
+   old Dockerfile used eleven separate `apt-get install` layers and never cleaned the apt lists.
+
+Pin the base image by tag and add the `@sha256:` digest with a comment on refreshing it — one line,
+and it is where "updated, but not at any cost" actually lands.
+
+`requirements.in` stays deliberately short: Django, DRF, django-ltree-2, psycopg[binary], gunicorn,
+pip-tools. **Nothing else** — no celery, no OCR, no LLM SDKs, no `python-dotenv`.
+
+### pgvector stays dormant, but provably present
+
+Enable the extension with stock Django —
+`django.contrib.postgres.operations.CreateExtension('vector')` in the initial migration — and add
+**no** vector fields. This needs no `pgvector` Python package, and the migration would fail on a
+non-pgvector image, so the capability is proven present while staying genuinely dormant. For `ltree`, do **not** add a `CreateExtension('ltree')` of your own: `django_ltree` ships its own
+`0001_create_extension` migration that does it. What is needed instead is an explicit dependency on
+it, which `makemigrations` cannot infer — `dependencies = [("django_ltree", "0001_create_extension")]`
+— because otherwise the ordering is unspecified and a fresh database can try to create the ltree
+column before the extension exists.
+
+### Settings bugs from the old project, not to be repeated
+
+- `DEBUG` parsed properly: `os.environ.get("DEBUG", "0").lower() in ("1", "true", "yes")`. The old
+  code was `not not os.environ.get("DEBUG", False)`, so **`DEBUG=0` was truthy**.
+- `ALLOWED_HOSTS` and `CSRF_TRUSTED_ORIGINS` from env, not a hardcoded `['*']`.
+- `SECRET_KEY` from env, no fallback, hard failure when absent and not `DEBUG`.
+- **No committed secrets.** The old `testbooks/api/constants.py` holds live-looking OpenAI and
+  Anthropic API keys. Not copied here — **and they should be rotated.**
+
+---
+
+## 9. Seeding (phase A only)
+
+Phase B needs no seeding: it *is* the real data. This is a development convenience. **The old
+repository is never modified** — three read-only GETs against its already-running API.
+
+```
+python manage.py import_old_library \
+    --authors /srv/seed/authors.json \
+    --topics  /srv/seed/topics.json \
+    --books   /srv/seed/books.json \
+    [--dry-run] [--no-preserve-ids]
+```
+
+The owner curls on the host (README uses `<old-host>`, never a real hostname or path):
+
+```
+curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/author/"       -o seed/authors.json
+curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/topic/?tree=1" -o seed/topics.json
+curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/book/"         -o seed/books.json
+```
+
+File-in rather than a `--from-url` mode, deliberately: the old server's credentials never enter the
+new codebase or its env, the JSON is re-runnable and diffable, and the command stays testable
+offline. A `--from-url` flag would put a token in shell history.
+
+Import order: **authors → topics → books** (books FK authors and M2M both).
+
+### Preserve primary keys — and reset the sequences
+
+**Preserve PKs.** Three reasons: `books.json` expresses `by_author`, `by_authors` and `topics` as
+integer ID arrays, so preserving them makes the import a trivial two-pass with no mapping table; the
+frontend persists author and topic IDs (`sessionStorage` key `palimpsest:study-home:book-list`, see
+`src/composables/useBookListUiState.ts:25`) and routes on IDs in the admin screens; and it makes
+old-vs-new payload comparison a literal `diff`.
+
+> **The thing everybody forgets:** inserting with an explicit `pk=` does **not** advance the Postgres
+> sequence. Leave it, and the next Book created through the admin collides with `pk=1` — silent for
+> weeks, then a baffling `IntegrityError`. The command's final step must reset the sequences for all
+> three tables to `max(id)+1`, via the output of `manage.py sqlsequencereset vault` or a direct
+> `ALTER SEQUENCE … RESTART WITH`. **In the command, not the README**, and logged.
+
+### Topic / ltree specifics
+
+- **Import `path` verbatim. Do not recompute it from `parent`.** The old labels *are* each node's
+  identity. Flatten the nested `?tree=1` payload depth-first into
+  `(id, path, library_code, name, prose_description)` and **discard `parent` and `children`** — `path`
+  already carries the whole structure, which is the point of ltree.
+- Insert shallowest-first (sort by `path.count('.')`). ltree does not require parent-before-child,
+  but django-ltree's `.children()` / `.ancestors()` are path-prefix queries, so a coherent order keeps
+  mid-import inspection sane.
+- **Pre-flight validation on labels.** ltree labels are restricted to `[A-Za-z0-9_]` (`-` in newer
+  Postgres, but do not rely on it). **One** old topic path with a hyphen, a space or a non-ASCII
+  character aborts the import mid-insert. Validate **every** path up front and report all offenders
+  before writing anything. `--dry-run` does exactly this, plus a field-coverage report. Run it first.
+
+### Robustness
+
+- `update_or_create(pk=…, defaults=…)` throughout, so re-running after a schema tweak is safe and
+  idempotent.
+- M2Ms set after creation (`book.topics.set(...)`, `book.by_authors.set(...)`), skipping unknown IDs
+  with **a warning per skip**, not an exception.
+- Each file's import in `transaction.atomic()`.
+- **Explicitly enumerate the keys it ignores** (`page_ranges`, `facet_applications`,
+  `facet_applications_cascaded`, `link_sr_workspace`, `by_author1/2/3`, `question_answers`,
+  `conversations`, `studynotes`) **and warn on any key it has never heard of.** That turns silent data
+  loss into a log line, and it is how you discover a field you forgot about.
+- Reject a book with a blank `title` rather than storing one — `compareTitles` reads it unguarded.
+- Final summary: created / updated / skipped per model, plus the sequence-reset confirmation.
+
+---
+
+## 10. Build sequence
+
+Each phase has a gate. Phases 1–2 are safe against the old server and can bake in production use
+before any backend exists.
+
+| # | Phase | Gate |
+|---|---|---|
+| **0** | Docs: retire the Backend Lock in `CLAUDE.md` / `AGENTS.md`; `.gitignore` additions | nothing to test |
+| **1** | Drop `by_author1/2/3` reads from the frontend (4 files) | `npm test` green, `npm run build` clean, **and a week of daily use against the old server** with author grouping verified. The only phase touching production behaviour, so the longest bake. |
+| **2** | The switch plumbing: `vite.config.ts` + `package.json` | plain `npm run dev` behaves **exactly** as before; `API_SERVER=new npm run dev` fails to connect — the correct failure |
+| **3** | Infrastructure skeleton, no app code | all three services healthy; `/django-admin/` serves a styled login page; `createsuperuser` and admin login work (**this is where you fight `CSRF_TRUSTED_ORIGINS`**); `down && up` idempotent |
+| **4** | SPA shell through nginx (`web/index.html` + `npm run build`) | `/` renders the login screen, theme resolved pre-paint, nav logo loads; `/study` deep link returns the shell, not a 404 — proving `@shell`. Login fails; expected. |
+| **5** | Models and migrations (+ `admin.py`) | `migrate` clean on a **dropped volume** (proves extension ordering); `\dx` shows `ltree` and `vector`; **`\dt` lists `testbooks_author/book/topic` + the two M2M tables in the new DB** — the check that makes phase B possible |
+| **6** | Auth: `authtoken`, `ObtainTokenWithStaff` → `{token, is_staff}` | `/api/vault/auth/` returns both keys; then `/testbooks/api/v1/auth/` returns the same — **first proof the rewrite works** |
+| **7** | Serializers, viewsets, pagination, ordering, middleware, `compat.py` | all four endpoints answer on both paths; `/topic/?tree=1` returns **roots only** |
+| **8** | Seeding command | `--dry-run` reports zero invalid ltree labels and zero unknown keys; real run counts match `jq 'length'`; a new `Book` in the shell gets a fresh pk |
+| **9** | Payload parity against the diff harness below | diff empty modulo the documented exclusions, **and the `machine_name` ordering list byte-identical** |
+| **10** | Flip, live (phase A) | the §11 checklist end to end, including the revert |
+| **11** | **Phase B**: read-only role against production | §11 phase-B checklist |
+
+Do phase 5 **after** curling the seed JSON, and inspect it first — `jq '.[0]' seed/books.json` settles
+whether `authors` / `organizations` / `physical_properties` are real columns.
+
+**Later, not this milestone:** sweep the remaining ~62 strings into one module, fix the 5 test
+assertions, set `LEGACY_ALIASES=0`, confirm nothing 404s, then delete
+`docker/config/snippets/legacy-aliases-1.conf`, the `replace()` in `vite.config.ts`, and
+`vault/compat.py` in one commit.
+
+---
+
+## 11. Verification
+
+### Payload parity — the most valuable single check
+
+```sh
+OLD=http://<old-host>:19197 ; NEW=http://localhost:19297
+DROP='del(.page_ranges, .link_sr_workspace, .facet_applications,
+          .by_author1, .by_author2, .by_author3,
+          .question_answers, .conversations, .studynotes)'
+
+for ep in author/ book/ 'topic/?tree=1'; do
+  curl -s -H "Authorization: Token $OLD_T" "$OLD/testbooks/api/v1/$ep" | jq -S "map($DROP)" > /tmp/old.json
+  curl -s -H "Authorization: Token $NEW_T" "$NEW/testbooks/api/v1/$ep" | jq -S "map($DROP)" > /tmp/new.json
+  echo "== $ep"; diff /tmp/old.json /tmp/new.json | head -40
+done
+```
+
+- [ ] Differences confined to the deliberate exclusion list.
+- [ ] `jq -r '.[].machine_name'` on both book lists diffs to nothing. The list is unpaginated, so
+      **order is part of the contract.**
+- [ ] `jq 'length'` on `topic/?tree=1` identical — catches the roots-only mistake.
+- [ ] Canonical and legacy paths return byte-identical bodies on the new server.
+- [ ] `curl -i` on the new server shows `X-Palimpsest-Backend: vault`; the old server shows no such
+      header.
+
+### Cold start
+
+- [ ] `docker compose down -v && docker compose --profile own-db up --build`.
+- [ ] Logs in order: DB wait → `migrate` applying `0001_initial` → `collectstatic` → gunicorn.
+- [ ] `/django-admin/` login page, styled, login works.
+- [ ] **The old stack is still reachable on 19197 — run this, do not assume it.**
+- [ ] `psql -h localhost -p 20402 …  -c '\dt'` from the host lists the `testbooks_*` tables.
+
+### The flip (phase A)
+
+- [ ] **First, log out.** `localStorage.palimpsest_token` holds an old-server token, and
+      `src/router/router.ts` guards on token *presence*, not validity — so you land on `/study`
+      believing you are logged in, and every call 401s. **This will be your first confusing failure
+      if you skip it.**
+- [ ] `API_SERVER=new npm run dev`; log in with the new superuser.
+- [ ] Network tab: `/testbooks/api/v1/book/` → 200 with `X-Palimpsest-Backend: vault`. **The flip
+      proof.**
+- [ ] Study Home populates. Group by author → real names, not "Unknown". Group by topic → the real
+      hierarchy, proving the ltree paths survived. Sort by published and title, both directions.
+      Topic and author filters narrow the list. The text filter matches title, abbrev, machine name
+      and year.
+- [ ] Thumbnails render — proving `/media` stayed on the old server.
+- [ ] Click a book → `/study/<machine_name>` loads.
+- [ ] No `facet-query` console error (the `compat.py` stub).
+- [ ] Section views fail with a legible `501 {"error": "not migrated: …"}` — **expected**, and the
+      migration-progress indicator rather than a mystery.
+
+### The revert
+
+- [ ] `Ctrl-C`, plain `npm run dev`, log out, log back in with the old credentials.
+- [ ] `X-Palimpsest-Backend` **absent**. Sections, findings, study notes, conversations and search all
+      work as before.
+- [ ] `git diff main --stat` on the frontend shows **only** `vite.config.ts`, `package.json` and the
+      four phase-1 files. Zero `.vue` store/composable churn. **This is the "minimal change" proof.**
+- [ ] `git revert` of the phase-2 commit alone restores the prior `vite.config.ts`, and
+      `npm run dev` still works.
+
+### Built deployment
+
+- [ ] `npm run build`, reload `http://localhost:19297/` — the new stack serves the SPA against itself,
+      no Vite involved. Same checklist as the flip.
+- [ ] Navigate to `/study/<machine_name>`, press F5. The page returns — proving `@shell`.
+- [ ] `static/` contains no `index.html`, and `web/index.html` survived the build.
+
+### Phase B — live production data, read-only first
+
+- [ ] Create a **`SELECT`-only** role on the old Postgres for the new Django.
+- [ ] Point `docker/env/postgres.env` at the production host with that role; set
+      `PALIMPSEST_DB_MODE=shared`; bring up **without** `--profile own-db`.
+- [ ] The entrypoint prints the "skipping migrate" message.
+- [ ] `docker compose exec api python manage.py migrate` — confirm it **refuses** with a
+      `CommandError` naming `PALIMPSEST_DB_MODE=shared`, and that
+      `manage.py migrate --fake` refuses identically. Then confirm **nothing was created**:
+      `SELECT count(*) FROM information_schema.tables WHERE table_schema='public'` against a
+      database it has never touched must still be 0. A no-op that *looks* successful is the
+      failure mode here, so test the table count, not the exit code.
+- [ ] `curl -H "Authorization: Token $EXISTING_OLD_TOKEN" .../api/vault/book/` with a token **already
+      issued by the old server** returns the real library. This proves the shared
+      `auth_user`/`authtoken_token` tables work — i.e. that skipping the custom user model was right.
+- [ ] Payload parity harness again, old vs new, against the **same** database: same books, same ids,
+      same count.
+- [ ] Flip the frontend and confirm Study Home shows the real library. **Do not** clear
+      `localStorage` this time — the token working is the test.
+- [ ] The old server on 19197 is unaffected throughout.
+- [ ] `updateBook()` PATCH returns 500 — expected; it confirms the role really is read-only.
+- [ ] Only then grant write on the five `testbooks_*` tables and `django_session`, and re-test the
+      PATCH and admin login.
+
+---
+
+## 12. Risks — the ones that will actually bite
+
+1. **Phase B points at production.** The three safety layers (the `migrate` override, the entrypoint
+   skip, the read-only role) are not optional and the read-only pass comes first. The one
+   unrecoverable mistake is `migrate --fake` against that database: it corrupts the migration state
+   phase C depends on. The real hazard is a *silent* fake-apply rather than a loud one — see the
+   warning in section 2 about `allow_migrate()`, which was tried here and produced exactly that.
+   **Test any such guard by table count, never by exit code.**
+2. **Stale token after the flip.** Highest-probability first failure; see the flip checklist. Longer
+   term, have `apiFetch` call `logout()` on a 401, or namespace the `localStorage` key per backend.
+3. **`CSRF_TRUSTED_ORIGINS` and the admin.** Django admin login behind a reverse proxy on a
+   non-standard port fails with "CSRF verification failed" until this holds the exact scheme+host+port
+   the browser used. Django's admin is not proxied by the Vite dev server, so the origins that matter are `http://localhost:19297` (through nginx) and `http://localhost:20401` (direct). The single
+   most common first-hour failure of this exact setup.
+4. **Explicit-PK inserts leave the sequence at 1.** Silent until the first admin-created record. Must
+   live inside the import command.
+5. **ltree label characters.** One hyphen or space in an old topic path aborts the import mid-flight.
+   `--dry-run` exists for this and must validate *all* paths before writing anything.
+6. **`?tree=1` returning all topics instead of roots only.** Does not error — silently produces a
+   topic list with every node repeated once per ancestor. Caught only by comparing lengths.
+7. **Compose project-name collision.** Without an explicit `name:`, Compose derives the project name
+   from the directory. If the old stack's directory is also called something that collides, the two
+   stacks share container and volume namespaces. Set `name: palimpsest` at the top of
+   `docker-compose.yml`. **Port separation does not protect you from this.**
+8. **Bind-mount UID mismatch.** Running as a non-root user with `./server:/app` is fine on Docker
+   Desktop for Mac and breaks on Linux. Either `--build-arg UID=$(id -u)` or accept root in this
+   household stack — but decide deliberately, because the symptom (`collectstatic` permission denied)
+   appears at entrypoint step 4 and looks like a Django problem.
+9. **Production schema drift is invisible until it bites.** `Topic.library_code` is one suspected case:
+   migration `0043_findings_phase1.py` created it NOT NULL, while the current model source says
+   `null=True, blank=True`. **Read `\d` on all five tables and treat the live database as the
+   authority**, not the old model source, before writing `0001_initial`.
+10. **`--require-hashes` is strict by design.** The first `pip-compile` run will likely need
+    `--allow-unsafe` for `pip`/`setuptools`, and any dep without a wheel for the platform fails hard.
+    That strictness is the feature — expect a fight on the first run rather than at 2am later.
+11. **`title` is the one unguarded read** (`bookGrouping.ts:102`). Non-nullable, non-blank, enforced on
+    import.
+12. **The aliases outliving their welcome.** Mitigated structurally by the `LEGACY_ALIASES=0` kill
+    switch, which makes "is the sweep complete?" runnable rather than an opinion, and by keeping all
+    stubs in `vault/compat.py` — so the end of the migration is three file deletions in one commit.
+13. **`django-ltree-2` is a small, quiet package** and the reason Django is pinned to 6.0. If it
+    misbehaves, the fallback is a self-FK `parent` plus a materialised `path` `CharField` — **but note
+    that in phase B the live `testbooks_topic.path` is a real `ltree` column, so that fallback is only
+    available from phase C.** Settle this early; it affects `0001_initial`.
+14. **`emptyOutDir: true` wipes `Apps/Palimpsest/static`** on every frontend build. Nothing
+    hand-written may ever live there — hence `web/`.
+15. **The old backend's filesystem path and hostname must never be written into this repository** —
+    not in a comment, a doc, or a commit message. Use `<old-host>` placeholders; `.env` is gitignored.

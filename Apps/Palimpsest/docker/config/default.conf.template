@@ -1,0 +1,79 @@
+# Palimpsest front door.
+#
+# Processed by the nginx image's envsubst step on startup, which is how the
+# legacy-alias kill switch works: ${LEGACY_ALIASES} selects between a file
+# holding the rewrites and an empty one. NGINX_ENVSUBST_FILTER in the compose
+# file restricts substitution to that single variable, so nginx's own $uri,
+# $host and friends pass through untouched.
+
+upstream api_upstream {
+    server api:8000;
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    client_max_body_size 64m;
+
+    # ---- the single-page app, at / -------------------------------------
+    #
+    # It must be at the root: the router is createWebHistory() with no base,
+    # and components reference /logos/... absolutely.
+    #
+    # The build output and the HTML shell are two DIFFERENT directories,
+    # because Vite's emptyOutDir would wipe the shell if it lived alongside
+    # the bundles -- and one `root` cannot cover both. The named location
+    # below solves that and doubles as the SPA deep-link fallback: a real
+    # file is served from the build, anything else falls through to the
+    # shell, so /study/some-book survives a hard reload.
+    location / {
+        root /srv/static;
+        try_files $uri @shell;
+        add_header Cache-Control "no-cache";
+    }
+
+    location @shell {
+        root /srv/shell;
+        try_files /index.html =404;
+    }
+
+    # ---- Django --------------------------------------------------------
+    location /api/ {
+        include /etc/nginx/snippets/proxy.conf;
+        proxy_pass http://api_upstream;
+    }
+
+    # Without this, a mistyped /api (no trailing slash) falls through to the
+    # shell and answers 200 with the whole app, which is a confusing way to
+    # learn you dropped a character.
+    location = /api {
+        return 404;
+    }
+
+    # /django-admin/, not /admin/ -- the Vue app's router owns /admin and its
+    # children, so proxying that to Django would shadow the app's own staff
+    # screens in the built deployment.
+    location /django-admin/ {
+        include /etc/nginx/snippets/proxy.conf;
+        proxy_pass http://api_upstream;
+    }
+
+    # Django's own collected assets. NOT /static/, which is the Vue build's
+    # directory name, and not / where the Vue build is served.
+    location /django-static/ {
+        alias /srv/django-static/;
+        access_log off;
+        expires 1h;
+    }
+
+    location /media/ {
+        alias /srv/media/;
+        access_log off;
+    }
+
+    # ---- compatibility -------------------------------------------------
+    # Delete this include, and the file it names, together with the
+    # frontend's hardcoded URLs. See BackendMigration.md section 3.
+    include /etc/nginx/snippets/legacy-aliases-${LEGACY_ALIASES}.conf;
+}
