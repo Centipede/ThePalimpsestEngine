@@ -1,0 +1,13 @@
+# The Vite build output and the frontend source are mounted into nginx, never
+# built into the API image.
+static/
+media/
+seed/
+web/
+
+**/.env
+**/*.pyc
+**/__pycache__/
+**/.DS_Store
+**/.pytest_cache/
+**/node_modules/

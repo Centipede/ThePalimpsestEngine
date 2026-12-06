@@ -1,0 +1,77 @@
+"""
+Library viewsets.
+
+The payload contract these reproduce is the old server's, because the Vue app is
+in production use and was not changed to accommodate this backend. Two details
+carry most of the weight:
+
+  * the book list is an unpaginated bare array in a specific order, and
+  * books are addressed by machine_name, never by pk.
+"""
+
+from rest_framework.viewsets import ModelViewSet
+from rest_framework.response import Response
+
+from vault import trees
+from vault.models import Author, Book, Topic
+from vault.serializers import AuthorSerializer, BookSerializer, TopicSerializer
+
+
+class AuthorViewSet(ModelViewSet):
+    queryset = Author.objects.all().order_by("full_name", "abbrev")
+    serializer_class = AuthorSerializer
+
+
+class TopicViewSet(ModelViewSet):
+    queryset = Topic.objects.all()
+    serializer_class = TopicSerializer
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context["tree"] = self.request.query_params.get("tree") == "1"
+        return context
+
+    def list(self, request, *args, **kwargs):
+        topics = list(self.filter_queryset(self.get_queryset()))
+
+        if request.query_params.get("tree") != "1":
+            return Response(self.get_serializer(topics, many=True).data)
+
+        # One query for the whole forest, stitched together in Python, and only
+        # the roots are returned -- the library store recurses into `children`
+        # itself, so handing it every node would duplicate the topic list.
+        context = self.get_serializer_context()
+        context["topic_children"] = trees.index_by_parent(topics)
+        context["topic_parents"] = self._parent_ids(topics)
+
+        serializer = self.get_serializer(
+            trees.roots_only(topics), many=True, context=context
+        )
+        return Response(serializer.data)
+
+    @staticmethod
+    def _parent_ids(topics):
+        """Topic pk -> parent pk, derived from the ltree paths, no extra queries."""
+        by_path = {str(topic.path): topic.pk for topic in topics}
+        return {
+            topic.pk: by_path.get(trees.parent_path(topic))
+            for topic in topics
+            if trees.parent_path(topic) is not None
+        }
+
+
+class BookViewSet(ModelViewSet):
+    # The ordering the frontend's book list arrives in. It lives here rather than
+    # on Book.Meta so that it costs a join only on this query -- see models.py.
+    queryset = (
+        Book.objects.select_related("by_author")
+        .prefetch_related("topics", "by_authors")
+        .order_by("by_author__abbrev", "published", "abbrev")
+    )
+    serializer_class = BookSerializer
+
+    # stores/library.ts calls /book/<machine_name>/ for both GET and PATCH.
+    # Default router config would route on pk and 404 every detail view.
+    lookup_field = "machine_name"
+    lookup_url_kwarg = "bookmn"
+    lookup_value_regex = r"[-\w]+"

@@ -1,0 +1,64 @@
+<!doctype html>
+<!--
+  The production HTML shell, served by nginx for / and for every unmatched path
+  (the SPA deep-link fallback).
+
+  Why this file is committed rather than generated: vite.config.ts sets
+  rollupOptions.input to two named entries, which REPLACES Vite's default HTML
+  input -- so the build emits palimpsest-web.js/.css, shoelace.js/.css and
+  logos/, and no index.html at all. Apps/Palimpsest-Web/index.html is dev-only;
+  it loads /src/main.ts, which does not exist in a build.
+
+  Why it lives in web/ and not in static/: the build's outDir is
+  ../Palimpsest/static with emptyOutDir: true, so every frontend build wipes that
+  directory. Nothing hand-written can survive there.
+
+  Keep in sync with Apps/Palimpsest-Web/index.html when that file changes.
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/logos/palimpsest-menu-icon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>The Palimpsest Engine</title>
+
+    <!--
+      Both stylesheets are linked by hand. With no HTML entry in the build there
+      is nothing to inject them, so omitting either one leaves the app unstyled.
+      Shoelace first, so the app's own rules win where they overlap.
+    -->
+    <link rel="stylesheet" href="/shoelace.css" />
+    <link rel="stylesheet" href="/palimpsest-web.css" />
+
+    <script>
+      // Resolve the theme before first paint, so a dark-mode user does not get a
+      // flash of the light theme while the bundle loads.
+      // NOTE: keep in sync with the resolution logic in src/stores/theme.ts.
+      (function () {
+        try {
+          var mode = localStorage.getItem('theme');
+          if (mode !== 'light' && mode !== 'dark') mode = 'system';
+          var dark =
+            mode === 'dark' ||
+            (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var root = document.documentElement;
+          root.setAttribute('data-theme', dark ? 'dark' : 'light');
+          root.classList.toggle('sl-theme-dark', dark);
+        } catch (e) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app">
+    </div>
+    <!--
+      Only this one script. palimpsest-web.js begins with `import"./shoelace.js"`,
+      which the browser resolves against the script's own URL, so shoelace loads
+      itself. The path is absolute so it still resolves on a deep route such as
+      /study/some-book.
+    -->
+    <script type="module" src="/palimpsest-web.js"></script>
+  </body>
+</html>

@@ -4,24 +4,26 @@ This file provides guidance to AI agents (Junie, Claude, etc.) when working with
 
 ## Project Status
 
-**Status (August 2026): Active Frontend Development.**
+**Status (December 2026): Active Frontend Development, plus the beginning of the backend migration.**
 
 The project has transitioned from the planning phase into active development of the frontend. We are building the public version of The Palimpsest Engine by migrating and refining features from a prior experimental test project.
 
-## Architectural Decision: The "Backend Lock"
+## Architectural Decision: Backend Migration (supersedes the "Backend Lock")
 
-To accelerate the implementation of necessary frontend features, the project has adopted a specific architectural constraint:
+The backend is being migrated **into** this repository, in small steps. The earlier "Backend Lock" — which treated the backend as permanently external and off-limits — no longer applies.
 
-1.  **Frontend:** Focused development using **Vue.js** (located in `Apps/Palimpsest-Web`).
-2.  **Backend:** The project is "locked" to the **existing experimental backend** (Django/PostgreSQL).
-3.  **Code Access:** The backend code is **not** included in this repository; it resides in a separate, private project. Agents should focus exclusively on the Vue.js frontend and assume the backend API is a given.
-4.  **Goal:** The primary objective is to implement frontend features that were identified as necessary during the planning and test project phases.
+**Read `Documentation/Planning/BackendMigration.md` before touching anything under `Apps/Palimpsest`.** It is the approved plan, and it records decisions, traps and verification steps that are expensive to rediscover.
+
+1.  **Frontend:** **Vue.js** in `Apps/Palimpsest-Web`. It is in daily production use by one person, so every change must leave it working and be revertible in one line.
+2.  **Backend:** A new Django project in `Apps/Palimpsest` — project package `service`, apps `vault` (library) and `study`. PostgreSQL via the `pgvector` image; nginx serves the Vue build.
+3.  **The old backend still exists** as a separate, private project, and it keeps running. Its code is not in this repository, and **its filesystem path and hostname must never be written into this repository** — use `<old-host>` placeholders.
+4.  **Goal:** Migrate only what current frontend functionality needs. Do not copy models, admin machinery or import/export beyond what the task at hand actually requires.
 
 ## Guidance for Agents
 
 -   **Consult Planning Documents:** Before proposing or implementing features, read the documents in `Documentation/Planning/`. These reflect deliberate architectural choices and lessons learned from the test project.
--   **Frontend Focus:** All coding tasks should be directed at the Vue.js application. Do not attempt to modify or locate backend logic within this repository.
--   **API Integration:** Develop against the existing Django REST Framework API. Since you cannot access the backend code, rely on existing frontend patterns or request clarification regarding API endpoints and data structures.
+-   **Two codebases, one repository:** Frontend work belongs in `Apps/Palimpsest-Web`, backend work in `Apps/Palimpsest`. Say which one you are in, and do not change both to solve one problem unless the migration plan calls for it.
+-   **API Integration:** The canonical scheme is `/api/vault/...` and `/api/study/...`, with no version segment. The frontend still sends the older `/testbooks/api/v1/...` and `/teststudy/api/v1/...` paths, which the proxy rewrites during the migration — see the migration document before changing any URL. Never put a backend URL in a component; add it to the matching `src/api/*.ts` module.
 -   **Maintain Flexibility:** The system favors experimentation and extension. Ensure that entity types, tools, and "observables" are configurable and not hard-coded.
 -   **AetherGraph Split:** Maintain the intentional split between AetherGraph (structure reconstruction) and Palimpsest (study experience).
 

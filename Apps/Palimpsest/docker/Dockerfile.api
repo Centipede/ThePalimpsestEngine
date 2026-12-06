@@ -1,0 +1,42 @@
+# The Palimpsest API.
+#
+# The one rule this file exists to enforce: the build NEVER resolves
+# dependencies. The old stack copied only requirements.in and ran pip-compile at
+# build time, so no two builds were alike and its committed lockfile described
+# nothing -- it claimed Django 5.2.7 while the running container had 6.0.8.
+# Here requirements.txt is copied in and installed with --require-hashes, which
+# makes pip refuse anything not fully pinned.
+FROM python:3.13-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# No apt layer at all. psycopg[binary] and Pillow ship manylinux wheels, so
+# there is nothing to compile and no libpq-dev or gcc to install -- which is
+# also why the old image's eleven separate apt-get layers are absent.
+COPY server/requirements.txt /tmp/requirements.txt
+RUN pip install --require-hashes --no-deps -r /tmp/requirements.txt
+
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# Run as a non-root user. The uid is a build arg because the source tree is
+# bind-mounted in development: on Linux a mismatch makes collectstatic fail with
+# a permission error that looks like a Django problem. Match your own id -u
+# there; on Docker Desktop the default is fine.
+ARG APP_UID=9000
+ARG APP_GID=9000
+RUN groupadd -g "${APP_GID}" app \
+    && useradd -u "${APP_UID}" -g "${APP_GID}" -m -s /bin/bash app \
+    && mkdir -p /srv/django-static /srv/media \
+    && chown -R app:app /srv/django-static /srv/media
+
+WORKDIR /app
+USER app
+
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["gunicorn", "--config", "service/gunicorn.conf.py", "service.wsgi:application"]
