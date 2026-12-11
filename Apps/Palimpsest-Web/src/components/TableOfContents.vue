@@ -239,6 +239,11 @@ import { useLibraryStore } from '../stores/library';
 import { useFacetsStore } from '../stores/facets';
 import { useFacetExpectations, type FacetState } from '../composables/useFacetExpectations';
 import { apiFetch } from '../api';
+import {
+  expandThroughDepth as expandThrough,
+  collapseFromDepth as collapseFrom,
+  type TocExpansion,
+} from '../utils/tocExpansion';
 
 const props = withDefaults(defineProps<{
   bookStructure?: BookStructure,
@@ -547,29 +552,41 @@ function toggleSummary(entry: TocEntry) {
   saveState();
 }
 
-function expandAll() {
-  const maxDepth = allEntries.value.reduce((max, e) => Math.max(max, e.depth), 0);
-  tocState.value.depth = maxDepth + 1;
-  tocState.value.overrides = {};
+const depthByPath = computed(
+  () => new Map(allEntries.value.map(e => [e.section.path_full, e.depth]))
+);
+
+const maxDepth = computed(
+  () => allEntries.value.reduce((max, e) => Math.max(max, e.depth), 0)
+);
+
+function depthOf(pathFull: string): number | undefined {
+  return depthByPath.value.get(pathFull);
+}
+
+// The threshold and the overrides move together, and the rules for which way each may
+// move live in utils/tocExpansion.ts. The four buttons are all the same two operations:
+// expand or collapse from a given level, "all" being the outermost level either way.
+function applyExpansion(next: TocExpansion) {
+  tocState.value.depth = next.depth;
+  tocState.value.overrides = next.overrides;
   saveState();
+}
+
+function expandThroughDepth(depth: number) {
+  applyExpansion(expandThrough(tocState.value, depthOf, depth));
+}
+
+function collapseFromDepth(depth: number) {
+  applyExpansion(collapseFrom(tocState.value, depthOf, depth));
+}
+
+function expandAll() {
+  expandThroughDepth(maxDepth.value);
 }
 
 function collapseAll() {
-  tocState.value.depth = 0;
-  tocState.value.overrides = {};
-  saveState();
-}
-
-function expandToDepth(depth: number) {
-  tocState.value.depth = depth;
-  tocState.value.overrides = {};
-  saveState();
-}
-
-function collapseBelowDepth(depth: number) {
-  tocState.value.depth = depth;
-  tocState.value.overrides = {};
-  saveState();
+  collapseFromDepth(0);
 }
 
 function completedFor(section: Section): PMCompleted | undefined {
@@ -640,8 +657,8 @@ function formatLog(log: any) {
 defineExpose({
   expandAll,
   collapseAll,
-  expandToDepth,
-  collapseBelowDepth
+  expandThroughDepth,
+  collapseFromDepth
 });
 
 function getConversationHref(ref: ConversationRef) {

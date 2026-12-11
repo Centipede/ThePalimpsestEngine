@@ -62,11 +62,11 @@
                       class="depth-input"
                     ></sl-input>
                     <sl-button-group>
-                      <sl-button size="small" @click="tocRef?.expandToDepth(depthLevel)">
-                        Expand &lt; {{ depthLevel }}
+                      <sl-button size="small" @click="tocRef?.expandThroughDepth(depthLevel)">
+                        Expand 0..{{ depthLevel }}
                       </sl-button>
-                      <sl-button size="small" @click="tocRef?.collapseBelowDepth(depthLevel)">
-                        Collapse &gt; {{ depthLevel }}
+                      <sl-button size="small" @click="tocRef?.collapseFromDepth(collapseFromLevel)">
+                        Collapse {{ collapseFromLevel }}..max
                       </sl-button>
                     </sl-button-group>
                   </div>
@@ -122,11 +122,11 @@
                   class="depth-input"
                 ></sl-input>
                 <sl-button-group>
-                  <sl-button size="small" @click="tocRef?.expandToDepth(depthLevel)">
-                    Expand &lt; {{ depthLevel }}
+                  <sl-button size="small" @click="tocRef?.expandThroughDepth(depthLevel)">
+                    Expand 0..{{ depthLevel }}
                   </sl-button>
-                  <sl-button size="small" @click="tocRef?.collapseBelowDepth(depthLevel)">
-                    Collapse &gt; {{ depthLevel }}
+                  <sl-button size="small" @click="tocRef?.collapseFromDepth(collapseFromLevel)">
+                    Collapse {{ collapseFromLevel }}..max
                   </sl-button>
                 </sl-button-group>
               </div>
@@ -192,6 +192,12 @@ const error = ref('');
 const pageTitle = computed(() => `${book.value?.book.abbrev ?? props.machineName} | ${author.value?.abbrev ?? ''}`);
 
 const depthLevel = ref(1);
+
+// The collapse button starts one level below the expand button's range, so the two are
+// complements rather than overlapping at the chosen level. Pressing both in turn then
+// leaves the plain "everything to this depth" view the single old button gave, while
+// pressing either alone still only opens, or only shuts.
+const collapseFromLevel = computed(() => depthLevel.value + 1);
 const tocRef = ref<InstanceType<typeof TableOfContents> | null>(null);
 
 useHead({
