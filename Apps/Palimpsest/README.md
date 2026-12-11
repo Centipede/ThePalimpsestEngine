@@ -151,6 +151,84 @@ In short: set `PALIMPSEST_DB_MODE=shared` and point `postgres.env` at the
 production host, using a **`SELECT`-only role** for the first pass. Then bring
 the stack up *without* `--profile own-db`, so no local Postgres starts at all.
 
+`POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD` must then name the role
+and database on **that** server. The phase-A defaults (`palimpsest`/`palimpsest`)
+are local-only and will be refused there, so all three usually change together,
+not just the password.
+
+Check that before bringing the stack up. The probe the entrypoint runs is also
+a command, and it reports the server's own words:
+
+```sh
+docker compose run --rm --no-deps --entrypoint python api -m service.dbwait
+```
+
+It checks three things in the order they can fail, and reports which one did:
+
+| exit | meaning |
+|---|---|
+| 0 | connected, authenticated, and can read every table Django needs |
+| 1 | nothing answered — still starting, wrong host or port, firewall |
+| 2 | the server answered and **refused the login** — password, `pg_hba.conf`, database name |
+| 3 | connected, but **cannot read** tables Django requires, or they are absent |
+
+The first distinction is the one a socket probe cannot make: nothing listening
+yet is worth waiting out, a refused login never is. The second exists because
+authenticating is not the same as being able to read. A `SELECT`-only role
+created without its `GRANT` connects perfectly and passes `/api/health/`, which
+only runs `SELECT 1` — and then every request dies on `permission denied for
+table auth_user`, because token authentication is the first thing any request
+touches.
+
+Exit 3 lists the tables by name and splits them two ways: absent from the
+database (the live schema is not what these models describe — risk 9 in the
+migration document) versus present but unreadable (a missing grant). It takes
+the table names from Django's own app registry rather than a hand-written list,
+so it covers the M2M through tables and will follow the phase-C rename to
+`vault_*` without being edited.
+
+The privilege check runs in **shared mode only**. In `own` mode this role owns
+the database and the tables legitimately do not exist until the `migrate` that
+runs seconds later.
+
+### Granting the read-only role
+
+A `GRANT ... ON ALL TABLES IN SCHEMA public` is **per-database**, and it
+succeeds with no error or warning when run against the wrong one — while
+`CREATE ROLE` and `ALTER ROLE` are cluster-wide and do take effect. That
+combination is how a role ends up able to log in and read nothing. So check
+`\conninfo` first. As the table owner, in the right database:
+
+```sql
+CREATE ROLE palimpsest_ro WITH LOGIN;
+\password palimpsest_ro          -- hashes client-side: no plaintext in history or log
+
+-- Independent of any grant: every transaction this role opens is read-only at
+-- the server level, whatever it later turns out to have been granted.
+ALTER ROLE palimpsest_ro SET default_transaction_read_only = on;
+
+GRANT CONNECT ON DATABASE <db>  TO palimpsest_ro;
+GRANT USAGE  ON SCHEMA   public TO palimpsest_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO palimpsest_ro;
+
+-- And on whatever the old Django creates while phase B is running. Without
+-- this, a new table on the old side is invisible rather than read-only.
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO palimpsest_ro;
+```
+
+Grant nothing on sequences: read-only does not need them, and withholding them
+is one more barrier against an accidental `INSERT`. Then run `dbwait` and expect
+exit 0 before bringing the stack up.
+
+When you later grant **write** on the five `testbooks_*` tables and
+`django_session`, remember that `default_transaction_read_only` outranks the
+grant and has to be released too, or the write will still fail and look like the
+grant did not work:
+
+```sql
+ALTER ROLE palimpsest_ro RESET default_transaction_read_only;
+```
+
 Migrations are blocked by two independent layers: the entrypoint skips them, and
 `service/management/commands/migrate.py` makes `manage.py migrate` **refuse out
 loud** — including `--fake`. (It does this as a command override rather than a

@@ -171,8 +171,10 @@ Why this beats mounting the legacy paths inside Django:
 
 - One URL tree. No duplicated DRF `api-root`, no instance-namespace juggling, no risk of `reverse()`
   resolving to a legacy path.
-- **`grep -r testbooks server/` returns zero hits.** The new backend is born clean and cannot grow a
-  dependency on the legacy scheme.
+- **No legacy URL appears anywhere under `server/`.** The new backend is born clean and cannot grow
+  a dependency on the legacy *URL* scheme. (The legacy *table* names do appear, in `vault/models.py`
+  and its initial migration — deliberately, and that is what makes phase B possible. So
+  `grep -r testbooks server/` is not zero; `grep -rn 'testbooks/api' server/` is.)
 - The shim lives in the same two files that already encode "which server am I talking to" —
   `vite.config.ts` and `nginx.conf`. The switch and the shim are the *same mechanism*, so they are
   deleted together.
