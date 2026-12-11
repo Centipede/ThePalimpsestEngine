@@ -14,23 +14,15 @@ set -eu
 # Belt and braces alongside compose's condition: service_healthy. The Postgres
 # image's first boot runs initdb, briefly accepts connections, then restarts --
 # and service_healthy can hand you exactly that window.
-echo "entrypoint: waiting for postgres at ${POSTGRES_HOST}:${POSTGRES_PORT}"
-attempt=0
-until python -c "
-import socket, sys
-try:
-    socket.create_connection(('${POSTGRES_HOST}', ${POSTGRES_PORT}), 3).close()
-except OSError:
-    sys.exit(1)
-"; do
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 60 ]; then
-        echo "entrypoint: postgres did not accept connections after 60 tries; giving up" >&2
-        exit 1
-    fi
-    sleep 1
-done
-echo "entrypoint: postgres is accepting connections"
+#
+# This authenticates; it does not merely open a socket. A socket probe is happy
+# with a Postgres that rejects every login, and in shared mode a refused login
+# is the single likeliest failure -- so the probe distinguishes "not up yet"
+# (wait) from "answered and refused us" (stop now, out loud). See
+# service/dbwait.py. Boot must not continue past this: a container that reaches
+# gunicorn with no usable database just serves 503s from /api/health/ with the
+# reason nowhere in the log.
+python -m service.dbwait
 
 # --- migrate, unless we are a guest in someone else's database --------------
 if [ "${PALIMPSEST_DB_MODE}" = "shared" ]; then

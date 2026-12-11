@@ -12,9 +12,15 @@ API changes freely.
 The Vue app still sends the older /testbooks/api/v1/... and /teststudy/api/v1/...
 paths. Those are NOT mounted here. They are rewritten to the canonical form in
 the proxy layer instead -- docker/config/snippets/legacy-aliases.conf for nginx,
-and the dev proxy in Apps/Palimpsest-Web/vite.config.ts -- so that
-`grep -r testbooks server/` stays empty and this backend never grows a
-dependency on the legacy scheme.
+and the dev proxy in Apps/Palimpsest-Web/vite.config.ts -- so that no legacy
+URL appears anywhere under server/ and this backend never grows a dependency on
+the legacy URL scheme.
+
+(The legacy *table* names are a separate matter and do appear, in vault/models.py
+and its initial migration. That is deliberate and is what makes the shared
+database phase possible -- see section 2 of the same document. So
+`grep -r testbooks server/` is not empty; what is empty is the set of legacy
+routes.)
 
 All 50 distinct URLs the frontend holds map by pure prefix substitution, which is
 what makes that possible. See Documentation/Planning/BackendMigration.md section 3.
