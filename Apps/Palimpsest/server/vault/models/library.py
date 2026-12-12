@@ -1,20 +1,8 @@
 """
-The library: topics, authors, books.
+Topics, authors and books -- the catalogue the book list is built from.
 
-Two things about this module are deliberate and should not be "cleaned up".
-
-**The table names are the old app's.** Every model sets db_table to
-`testbooks_*`. That is what lets this same code serve a fresh empty database and
-the OLD PRODUCTION database, which is the transitional phase the migration is
-built around -- clean Python names, legacy table names. The rename to `vault_*`
-is a single AlterModelTable migration per model, written only once the old Django
-is switched off for good. See Documentation/Planning/BackendMigration.md section 2.
-
-**This is a strict column subset of the production tables.** Everything omitted
-(`by_author1_id`, `by_author2_id`, `by_author3_id`, `link_sr_workspace_id`) is
-nullable there, so reads, updates and inserts all work against the live tables.
-Do not add a column here that production does not have without checking what
-that does to shared mode.
+The package docstring carries the rule about `db_table` and about these models
+being column subsets of their production tables. Read it first.
 """
 
 from django.contrib.postgres.fields import ArrayField
@@ -62,6 +50,10 @@ class Book(models.Model):
     many-to-many `by_authors` is the real relation, the frontend already prefers
     it via bookAuthorIds(), and not carrying the triplet forward is the point of
     a rewrite rather than a copy.
+
+    Also omitted: `link_sr_workspace`, an FK into the retired `testscanningroom`
+    app. All four columns are nullable in production, so leaving them out costs
+    nothing -- reads, updates and inserts against the live table all still work.
     """
 
     title = models.CharField(max_length=500)
