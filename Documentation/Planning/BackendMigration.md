@@ -172,7 +172,7 @@ Why this beats mounting the legacy paths inside Django:
 - One URL tree. No duplicated DRF `api-root`, no instance-namespace juggling, no risk of `reverse()`
   resolving to a legacy path.
 - **No legacy URL appears anywhere under `server/`.** The new backend is born clean and cannot grow
-  a dependency on the legacy *URL* scheme. (The legacy *table* names do appear, in `vault/models.py`
+  a dependency on the legacy *URL* scheme. (The legacy *table* names do appear, in `vault/models/`
   and its initial migration — deliberately, and that is what makes phase B possible. So
   `grep -r testbooks server/` is not zero; `grep -rn 'testbooks/api' server/` is.)
 - The shim lives in the same two files that already encode "which server am I talking to" —
@@ -421,16 +421,20 @@ Apps/Palimpsest/
 │   │   ├── wsgi.py / asgi.py
 │   │   └── gunicorn.conf.py
 │   ├── vault/
-│   │   ├── models.py  serializers.py  views.py  urls.py  admin.py
+│   │   ├── models/              library pages structure inforecords essentials
+│   │   │                        facets findings background search + defaults
+│   │   ├── admin/               one module per subject, same split as models
+│   │   ├── serializers.py  views.py  urls.py  auth.py
 │   │   ├── compat.py            every stub, nothing else; delete at the end
-│   │   ├── migrations/0001_initial.py
-│   │   └── management/commands/import_old_library.py
+│   │   ├── migrations/          0001_initial, 0002_structure_and_findings
+│   │   ├── management/commands/ vault_schema_check, make_dummy_library
+│   │   └── tests/               factories.py + one module per subject
 │   └── study/                   apps.py, models.py, urls.py (empty urlpatterns)
 ├── web/
 │   └── index.html               committed SPA shell — outside static/ by necessity
 ├── static/                      gitignored, Vite output (already in .gitignore)
 ├── media/                       gitignored
-└── seed/                        gitignored — the owner's curled library JSON
+└── seed/                        gitignored — reserved for the owner's own data
 ```
 
 `.gitignore` additions (the root file already has `/Apps/Palimpsest/static`):
@@ -715,76 +719,52 @@ column before the extension exists.
 
 ---
 
-## 9. Seeding (phase A only)
+## 9. Filling the database — and why there is no seeder
 
-Phase B needs no seeding: it *is* the real data. This is a development convenience. **The old
-repository is never modified** — three read-only GETs against its already-running API.
+**Decision (December 2026): `import_old_library` is deleted, not kept.** It worked, and it is
+gone anyway, because of what it could never do.
+
+It imported authors, topics and books from three JSON files curled off the old API. That is the
+part a payload can describe. It cannot describe the rest: **no whole-book dump exists on the old
+side.** Its own `export_books` management command covers books, pages and hOCR and never touches
+the logical structure, so there is no file anywhere — and no endpoint — from which the sections,
+content blocks, segments, info records, findings or essentials could be reconstructed. A seeder
+that fills three tables out of twenty-eight is not a seeding path; it is a thing that makes the
+database look populated while the screens that matter stay empty.
+
+So the work splits in two, and the two halves have nothing to do with each other.
+
+### Dummy data, which is this repository's business
 
 ```
-python manage.py import_old_library \
-    --authors /srv/seed/authors.json \
-    --topics  /srv/seed/topics.json \
-    --books   /srv/seed/books.json \
-    [--dry-run] [--no-preserve-ids]
+docker compose exec api python manage.py make_dummy_library [--books N] [--wipe]
 ```
 
-The owner curls on the host (README uses `<old-host>`, never a real hostname or path):
+A small synthetic library: a topic tree, two books, nested sections wired through
+`LSContent → TSBlockElement → TSContentArea → Page` so that `pageinfo` resolves, a root segment
+per section, processing manifests, digests and outlines, one facet applied per book, one identity
+shared between them, and a candidate awaiting review. Enough that every screen renders.
 
-```
-curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/author/"       -o seed/authors.json
-curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/topic/?tree=1" -o seed/topics.json
-curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/book/"         -o seed/books.json
-```
+It calls `vault/tests/factories.py`, the same builders the endpoint tests use. One set rather
+than two, deliberately: a fixture that drifts from reality then breaks a test, instead of quietly
+making the development database unlike anything real.
 
-File-in rather than a `--from-url` mode, deliberately: the old server's credentials never enter the
-new codebase or its env, the JSON is re-runnable and diffable, and the command stays testable
-offline. A `--from-url` flag would put a token in shell history.
+Two refusals, both first thing and both on purpose:
 
-Import order: **authors → topics → books** (books FK authors and M2M both).
+- **`PALIMPSEST_DB_MODE=shared` is refused outright**, in the manner of the `migrate` override in
+  §2 and for the same reason — this command writes, and in shared mode that database is
+  production.
+- **A database that already holds books is refused** unless `--wipe` is passed. The builders use
+  fixed machine names, so the alternative is an `IntegrityError` from somewhere in the middle of
+  a build — and the planners keep real test data in these volumes.
 
-### Preserve primary keys — and reset the sequences
+### Real data, which is the owner's
 
-**Preserve PKs.** Three reasons: `books.json` expresses `by_author`, `by_authors` and `topics` as
-integer ID arrays, so preserving them makes the import a trivial two-pass with no mapping table; the
-frontend persists author and topic IDs (`sessionStorage` key `palimpsest:study-home:book-list`, see
-`src/composables/useBookListUiState.ts:25`) and routes on IDs in the admin screens; and it makes
-old-vs-new payload comparison a literal `diff`.
-
-> **The thing everybody forgets:** inserting with an explicit `pk=` does **not** advance the Postgres
-> sequence. Leave it, and the next Book created through the admin collides with `pk=1` — silent for
-> weeks, then a baffling `IntegrityError`. The command's final step must reset the sequences for all
-> three tables to `max(id)+1`, via the output of `manage.py sqlsequencereset vault` or a direct
-> `ALTER SEQUENCE … RESTART WITH`. **In the command, not the README**, and logged.
-
-### Topic / ltree specifics
-
-- **Import `path` verbatim. Do not recompute it from `parent`.** The old labels *are* each node's
-  identity. Flatten the nested `?tree=1` payload depth-first into
-  `(id, path, library_code, name, prose_description)` and **discard `parent` and `children`** — `path`
-  already carries the whole structure, which is the point of ltree.
-- Insert shallowest-first (sort by `path.count('.')`). ltree does not require parent-before-child,
-  but django-ltree's `.children()` / `.ancestors()` are path-prefix queries, so a coherent order keeps
-  mid-import inspection sane.
-- **Pre-flight validation on labels.** ltree labels are restricted to `[A-Za-z0-9_]` (`-` in newer
-  Postgres, but do not rely on it). **One** old topic path with a hyphen, a space or a non-ASCII
-  character aborts the import mid-insert. Validate **every** path up front and report all offenders
-  before writing anything. `--dry-run` does exactly this, plus a field-coverage report. Run it first.
-
-### Robustness
-
-- `update_or_create(pk=…, defaults=…)` throughout, so re-running after a schema tweak is safe and
-  idempotent.
-- M2Ms set after creation (`book.topics.set(...)`, `book.by_authors.set(...)`), skipping unknown IDs
-  with **a warning per skip**, not an exception.
-- Each file's import in `transaction.atomic()`.
-- **Explicitly enumerate the keys it ignores** (`page_ranges`, `facet_applications`,
-  `facet_applications_cascaded`, `link_sr_workspace`, `by_author1/2/3`, `question_answers`,
-  `conversations`, `studynotes`) **and warn on any key it has never heard of.** That turns silent data
-  loss into a log line, and it is how you discover a field you forgot about.
-- Reject a book with a blank `title` rather than storing one — `compareTitles` reads it unguarded.
-- Final summary: created / updated / skipped per model, plus the sequence-reset confirmation.
-
----
+The `seed/` folder stays, gitignored, as the place that work will put its files. Nothing in this
+repository reads it. Getting the owner's collection across is its own piece of work, the owner
+drives it, and it happens when the model set is complete — not before, because until then there
+is nothing stable to load into. **The seed data must never be committed**: it is the owner's
+private collection, and copyright is the stated reason this system is single-tenant.
 
 ## 10. Build sequence
 
@@ -798,16 +778,16 @@ before any backend exists.
 | **2** | The switch plumbing: `vite.config.ts` + `package.json` | plain `npm run dev` behaves **exactly** as before; `API_SERVER=new npm run dev` fails to connect — the correct failure |
 | **3** | Infrastructure skeleton, no app code | all three services healthy; `/django-admin/` serves a styled login page; `createsuperuser` and admin login work (**this is where you fight `CSRF_TRUSTED_ORIGINS`**); `down && up` idempotent |
 | **4** | SPA shell through nginx (`web/index.html` + `npm run build`) | `/` renders the login screen, theme resolved pre-paint, nav logo loads; `/study` deep link returns the shell, not a 404 — proving `@shell`. Login fails; expected. |
-| **5** | Models and migrations (+ `admin.py`) | `migrate` clean on a **dropped volume** (proves extension ordering); `\dx` shows `ltree` and `vector`; **`\dt` lists `testbooks_author/book/topic` + the two M2M tables in the new DB** — the check that makes phase B possible |
+| **5** | Models and migrations (+ `admin/`) | `migrate` clean on a **dropped volume** (proves the extension and collation ordering); `\dx` shows `ltree` and `vector`; **`vault_schema_check` reports no absent table and no absent column** — the check that makes phase B possible |
 | **6** | Auth: `authtoken`, `ObtainTokenWithStaff` → `{token, is_staff}` | `/api/vault/auth/` returns both keys; then `/testbooks/api/v1/auth/` returns the same — **first proof the rewrite works** |
 | **7** | Serializers, viewsets, pagination, ordering, middleware, `compat.py` | all four endpoints answer on both paths; `/topic/?tree=1` returns **roots only** |
-| **8** | Seeding command | `--dry-run` reports zero invalid ltree labels and zero unknown keys; real run counts match `jq 'length'`; a new `Book` in the shell gets a fresh pk |
+| **8** | Dummy data (`make_dummy_library`) | the own database fills; `/django-admin/` opens every registered model; the command **refuses** with `PALIMPSEST_DB_MODE=shared`, and refuses a non-empty database without `--wipe`. There is no seeder — see §9 |
 | **9** | Payload parity against the diff harness below | diff empty modulo the documented exclusions, **and the `machine_name` ordering list byte-identical** |
 | **10** | Flip, live (phase A) | the §11 checklist end to end, including the revert |
 | **11** | **Phase B**: read-only role against production | §11 phase-B checklist |
 
-Do phase 5 **after** curling the seed JSON, and inspect it first — `jq '.[0]' seed/books.json` settles
-whether `authors` / `organizations` / `physical_properties` are real columns.
+Phase 5's `\dt` check is now `manage.py vault_schema_check`, which does the same comparison for
+every table at once and works in shared mode too — see §12.
 
 **Later, not this milestone:** sweep the remaining ~62 strings into one module, fix the 5 test
 assertions, set `LEGACY_ALIASES=0`, confirm nothing 404s, then delete
@@ -841,11 +821,30 @@ done
 - [ ] `curl -i` on the new server shows `X-Palimpsest-Backend: vault`; the old server shows no such
       header.
 
+### Schema agreement
+
+The gate that makes phase B possible, and the one thing here that can quietly be wrong. See risk 9.
+
+- [ ] `manage.py vault_schema_check` reports **no absent table, no absent column and no
+      nullability disagreement**, in own mode and in shared mode.
+- [ ] Its "in the database, in no model" list holds only the seven documented omissions:
+      `book.by_author1/2/3_id`, `book.link_sr_workspace_id`, `page.link_sr_plate_id`,
+      `page.ocr_rawimage`, `searchblock.of_qa_id`. Each is accounted for in `vault/models/`.
+- [ ] `\d` on one `path_id` column shows collation `en-natural`, and `\dx` shows `ltree` and
+      `vector`.
+
 ### Cold start
 
-- [ ] `docker compose down -v && docker compose --profile own-db up --build`.
-- [ ] Logs in order: DB wait → `migrate` applying `0001_initial` → `collectstatic` → gunicorn.
+Note that `manage.py test` creates and migrates a database from scratch, so a green test run is
+already a cold-start proof of the migration ordering — the collation before the tables, and the
+vector column round-tripping. Do the volume drop anyway, for the entrypoint:
+
+- [ ] `docker compose down -v && docker compose --profile own-db up --build`. **This destroys
+      whatever the planners put in the volume** — check before running it.
+- [ ] Logs in order: DB wait → `migrate` applying `0001_initial` then
+      `0002_structure_and_findings` → `collectstatic` → gunicorn.
 - [ ] `/django-admin/` login page, styled, login works.
+- [ ] `make_dummy_library` fills it, and every registered model opens in the admin.
 - [ ] **The old stack is still reachable on 19197 — run this, do not assume it.**
 - [ ] `psql -h localhost -p 20402 …  -c '\dt'` from the host lists the `testbooks_*` tables.
 
@@ -925,10 +924,15 @@ done
    non-standard port fails with "CSRF verification failed" until this holds the exact scheme+host+port
    the browser used. Django's admin is not proxied by the Vite dev server, so the origins that matter are `http://localhost:19297` (through nginx) and `http://localhost:20401` (direct). The single
    most common first-hour failure of this exact setup.
-4. **Explicit-PK inserts leave the sequence at 1.** Silent until the first admin-created record. Must
-   live inside the import command.
-5. **ltree label characters.** One hyphen or space in an old topic path aborts the import mid-flight.
-   `--dry-run` exists for this and must validate *all* paths before writing anything.
+4. **Explicit-PK inserts leave the sequence at 1.** Silent until the first record created without
+   one. It was the deleted seeder's job to reset the sequences; whatever eventually loads the
+   owner's real data inherits that job, and inherits this failure mode with it.
+5. **ltree label characters.** A label may hold only word characters, so one hyphen or space in a
+   path aborts a load mid-flight — and `LSSection.path` is **globally unique**, not unique per
+   book, so a fixture or an ingest that writes a human-readable root works for exactly one book
+   and then collides. Production numbers its roots `0`, `1`, `2` … across the whole table. See the
+   module docstring of `vault/models/structure.py`: the `path` column and the `path_full` column
+   do not even look alike.
 6. **`?tree=1` returning all topics instead of roots only.** Does not error — silently produces a
    topic list with every node repeated once per ancestor. Caught only by comparing lengths.
 7. **Compose project-name collision.** Without an explicit `name:`, Compose derives the project name
@@ -939,23 +943,57 @@ done
    Desktop for Mac and breaks on Linux. Either `--build-arg UID=$(id -u)` or accept root in this
    household stack — but decide deliberately, because the symptom (`collectstatic` permission denied)
    appears at entrypoint step 4 and looks like a Django problem.
-9. **Production schema drift is invisible until it bites.** `Topic.library_code` is one suspected case:
-   migration `0043_findings_phase1.py` created it NOT NULL, while the current model source says
-   `null=True, blank=True`. **Read `\d` on all five tables and treat the live database as the
-   authority**, not the old model source, before writing `0001_initial`.
-10. **`--require-hashes` is strict by design.** The first `pip-compile` run will likely need
+9. **Production schema drift is invisible until it bites — settled, December 2026.** The suspicion
+   was `Topic.library_code`, which `0043_findings_phase1.py` created NOT NULL while the model
+   source said `null=True`. It is **not** drifted: `0048` made it nullable afterwards. The lesson
+   stands even though the example dissolved, because reading only one migration is exactly how
+   that wrong conclusion was reached — `LSSection.path_id` and `LSContent.path_id` look like
+   `varchar(10)` if you read `0024_collation.py` and stop, and `0027` widens both to 50.
+
+   So: the end state was derived by replaying all 63 of the old migrations, then **compared
+   column for column against both live databases at once** — production and a fresh own-mode one,
+   via `information_schema.columns`. The two agree on every table, column, type, length,
+   nullability and collation; the only differences are the seven columns listed as deliberate
+   omissions in `vault/models/`. That comparison needed both databases up, which shared mode
+   cannot give you, so it is now a command instead:
+
+   ```
+   docker compose exec api python manage.py vault_schema_check
+   ```
+
+   Read-only, three SELECTs, safe in shared mode, and it reads table names out of the app registry
+   so it survives the phase-C rename to `vault_*` without an edit. Run it after touching any field.
+10. **Phase C inherits index names from before two renames, and Django does not know.** Production's
+    indexes on tables this app also has are identical in definition and **different in name** in
+    five places, because Postgres keeps an index's name through `ALTER TABLE ... RENAME`:
+
+    | production | what this app generates | why |
+    |---|---|---|
+    | `testbooks_uniqueentity_pkey` | `testbooks_foundidentity_pkey` | `UniqueEntity → FoundIdentity` (old `0043`) |
+    | `testbooks_findingcontext_is_facet_id_…` | `…_of_facet_id_…` | `is_facet → of_facet` (old `0046`) |
+    | `testbooks_foundidentity_is_facet_id_…` | `…_of_facet_id_…` | same |
+    | `testbooks_findingoccurrence_of_candidate_id_…` | `…_of_context_id_…` | `of_candidate → of_context` (old `0049`) |
+    | `testbooks_facetquery_machine_name_*_uniq` | `…_key` | Postgres named ours, Django named theirs |
+
+    Harmless in shared mode and harmless for reads and writes forever: Django finds an index by
+    introspecting the columns, not by name. It bites exactly once — the first time a migration here
+    tries to **drop or alter** one of those five, after a phase-C `pg_dump` restore, because the
+    name it goes looking for is not the name that is there. The GIN and HNSW index names, which
+    matter more often, do agree: they are spelled out explicitly in the models rather than left to
+    be derived.
+11. **`--require-hashes` is strict by design.** The first `pip-compile` run will likely need
     `--allow-unsafe` for `pip`/`setuptools`, and any dep without a wheel for the platform fails hard.
     That strictness is the feature — expect a fight on the first run rather than at 2am later.
-11. **`title` is the one unguarded read** (`bookGrouping.ts:102`). Non-nullable, non-blank, enforced on
+12. **`title` is the one unguarded read** (`bookGrouping.ts:102`). Non-nullable, non-blank, enforced on
     import.
-12. **The aliases outliving their welcome.** Mitigated structurally by the `LEGACY_ALIASES=0` kill
+13. **The aliases outliving their welcome.** Mitigated structurally by the `LEGACY_ALIASES=0` kill
     switch, which makes "is the sweep complete?" runnable rather than an opinion, and by keeping all
     stubs in `vault/compat.py` — so the end of the migration is three file deletions in one commit.
-13. **`django-ltree-2` is a small, quiet package** and the reason Django is pinned to 6.0. If it
+14. **`django-ltree-2` is a small, quiet package** and the reason Django is pinned to 6.0. If it
     misbehaves, the fallback is a self-FK `parent` plus a materialised `path` `CharField` — **but note
     that in phase B the live `testbooks_topic.path` is a real `ltree` column, so that fallback is only
     available from phase C.** Settle this early; it affects `0001_initial`.
-14. **`emptyOutDir: true` wipes `Apps/Palimpsest/static`** on every frontend build. Nothing
+15. **`emptyOutDir: true` wipes `Apps/Palimpsest/static`** on every frontend build. Nothing
     hand-written may ever live there — hence `web/`.
-15. **The old backend's filesystem path and hostname must never be written into this repository** —
+16. **The old backend's filesystem path and hostname must never be written into this repository** —
     not in a comment, a doc, or a commit message. Use `<old-host>` placeholders; `.env` is gitignored.

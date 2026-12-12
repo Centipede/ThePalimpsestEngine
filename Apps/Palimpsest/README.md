@@ -116,30 +116,36 @@ Two things to expect when you flip, neither of which is a bug:
 Which backend answered a request is visible in the `X-Palimpsest-Backend`
 response header. The old server has no such header, so its presence is the proof.
 
-## Seeding the library (phase A only)
+## Filling the database
 
-The new database starts empty. Curl three read-only endpoints off the old server
-with your existing token — nothing here contacts it, deliberately, so no
-credential for the old system enters this codebase:
+The new database starts empty, and there are two different problems hiding in
+that sentence.
 
-```sh
-OLD=http://<old-host>:19197
-curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/author/"        -o seed/authors.json
-curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/topic/?tree=1"  -o seed/topics.json
-curl -s -H "Authorization: Token $OLD_TOKEN" "$OLD/testbooks/api/v1/book/"          -o seed/books.json
-```
-
-Validate before writing anything — this checks every ltree path and reports any
-payload key the command does not recognise:
+**Dummy data, for development.** A small synthetic library -- two books, a topic
+tree, sections wired through to pages so page numbers resolve, one facet, one
+identity, and a candidate awaiting review:
 
 ```sh
-docker compose exec api python manage.py import_old_library --dir /srv/seed --dry-run
-docker compose exec api python manage.py import_old_library --dir /srv/seed
+docker compose exec api python manage.py make_dummy_library
+docker compose exec api python manage.py make_dummy_library --books 4 --wipe
 ```
 
-It preserves primary keys (so an old-vs-new payload `diff` is meaningful), is
-idempotent, and resets the id sequences afterwards — without which the next book
-created in the admin would collide with `id=1`.
+It refuses outright in shared mode, because there the database it would write to
+is production. It also refuses rather than add to a database that already holds
+books, since it uses fixed machine names -- pass `--wipe` if replacing them is
+what you meant.
+
+It runs the same builders the tests use (`vault/tests/factories.py`), on purpose:
+one set of builders rather than two means a fixture that drifts from reality
+breaks a test instead of quietly making the dev database unlike anything real.
+
+**Real data is a separate piece of work, and is the owner's.** There is no
+seeder, and the `import_old_library` command that used to live here has been
+deleted. It only ever covered authors, topics and books, which is the part a
+JSON dump can describe -- and no dump of the logical structure exists on the old
+side at all, so the sections, content blocks, findings and essentials could never
+have come across that way. The `seed/` folder stays, gitignored, as the place
+that work will put its files. See section 9 of the migration document.
 
 ## Pointing at the old production database
 
