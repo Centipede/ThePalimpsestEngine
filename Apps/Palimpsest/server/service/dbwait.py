@@ -161,7 +161,7 @@ def classify(rows, essential_by_table):
 
     `missing` is its own category rather than a kind of unreadable because in
     shared mode it means something quite different and worse: the live schema is
-    not the one these models describe. That is risk 9 in the migration document,
+    not the one these models describe. That is risks 9 and 10 in the migration document,
     and "the table is not there" should never be reported as "you forgot a
     GRANT".
     """

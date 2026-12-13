@@ -13,7 +13,7 @@ ltree paths, so none of this needs a database.
 
 from django.test import SimpleTestCase
 
-from vault import trees
+from vault.tools import trees
 from vault.models import Topic
 
 

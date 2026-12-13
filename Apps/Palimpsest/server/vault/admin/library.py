@@ -1,14 +1,14 @@
 """
-Library admin.
-
-No ImportExportMixin. The old project wired django-import-export into nine
-ModelResource classes that contained no logic at all -- just the stock CSV
-buttons -- and the seeding path here is a management command instead.
+Topics, authors and books: the catalogue.
 """
 
 from django.contrib import admin
 
-from vault.models import Author, Book, Topic
+from vault.models import (
+    Author,
+    Book,
+    Topic,
+)
 
 
 @admin.register(Author)

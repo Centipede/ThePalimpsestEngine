@@ -1,0 +1,235 @@
+"""
+Background work: the task rows, and the shapes of what they carry.
+
+**Nothing in this backend runs any of them.** The worker that did is not part of
+this migration, and the endpoints that would start a task answer 501 instead of
+writing a row nothing can pick up -- a queued job no worker will ever take is
+worse than an honest refusal.
+
+The models are here for two reasons. The live table holds rows a running server
+is working through, so this Django has to be able to read them; and
+`active_background_task/` is a read-only endpoint the frontend polls, which must
+report what is actually happening rather than silence.
+
+The pydantic classes beside each model document the JSON columns' real shapes.
+Nothing validates against them on the way in -- the running worker writes those
+columns and uses `None` in places a strict model would reject -- so they are for
+reading, and for the code that eventually replaces that worker.
+"""
+
+import datetime
+from typing import Dict, List, Literal, Optional
+
+from django.db import models
+from pydantic import BaseModel
+
+from vault.models import defaults
+
+
+class BackgroundTask(models.Model):
+    """
+    One long-running intention: gather info for a book, match an identity.
+
+    A task fans out into jobs, usually one per section.
+    """
+
+    class Goal(models.TextChoices):
+        TRANSLATE = "translate", "Translate"
+        GATHER_INFO = "gather-info", "Gather Info"
+        MATCH_IDENTITY = "match-identity", "Match Identity"
+
+    class GIOrderList(BaseModel):
+        facets: List[str]
+        essentials: List[str]
+
+    class GIContextList(BaseModel):
+        """
+        The grouping level. A context is the clustering of a section's block
+        findings into one entity per facet, so this level only ever carries
+        facets -- there is nothing of the 'digest' / 'outline' kind to gather.
+        """
+
+        facets: List[str]
+
+    class GINeeds(BaseModel):
+        for_sections: "BackgroundTask.GIOrderList"
+        for_segments: "BackgroundTask.GIOrderList"
+        for_contexts: "BackgroundTask.GIContextList"
+        for_content: "BackgroundTask.GIOrderList"
+
+    class TaskGatherInfo(BaseModel):
+        needs: "BackgroundTask.GINeeds"
+        estimated_phases: List[str]
+        # Regenerate even where the processing manifest says the work is done.
+        force: bool = False
+
+        # The pyramid phase is walked depth-first by ONE of the task's jobs on
+        # behalf of all of them, because a section's representation has to be
+        # written after the subtrees before it. `pyramid_root_pf` names that
+        # job's section; `pyramid_started_at` is what tells a forced step it has
+        # already run in this run, and so stops force from looping forever.
+        pyramid_root_pf: Optional[str] = None
+        pyramid_started_at: Optional[datetime.datetime] = None
+
+    class MatchFrontier(BaseModel):
+        """
+        How far the identity scan has reached out from the chapter the user was
+        reading.
+
+        The seed is the section whose context the user linked by hand. Sections
+        are examined outwards from it in reading order, `radius` rings at a time,
+        and only sections that actually hold an unidentified context of the right
+        facet are ever enqueued.
+        """
+
+        seed_section_pf: str
+        radius: int = 0
+        exhausted: bool = False
+
+    class TaskMatchIdentity(BaseModel):
+        """
+        Unlike a gather-info task, a match-identity task is not deleted when it
+        runs out of work: it goes `dormant` and is re-woken, with a fresh seed,
+        the next time the user links a context to the same identity.
+        """
+
+        phase: Literal["build_dossier", "scanning", "dormant"] = "build_dossier"
+        frontier: "BackgroundTask.MatchFrontier"
+        force: bool = False
+        note: Optional[str] = None  # why a dormant task went dormant
+
+    goal = models.CharField(max_length=50, choices=Goal.choices)
+    title = models.CharField(
+        max_length=200, null=True, blank=True, help_text="Optional title for the task"
+    )
+    in_book = models.ForeignKey(
+        "vault.Book",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="background_tasks",
+    )
+
+    language_target = models.CharField(max_length=10)
+
+    gather_info = models.JSONField(
+        default=dict, help_text="Pydantic model: TaskGatherInfo"
+    )
+
+    for_identity = models.ForeignKey(
+        "vault.FoundIdentity",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="background_tasks",
+        help_text="There is one match-identity task per found identity.",
+    )
+    match_identity = models.JSONField(
+        default=dict, help_text="Pydantic model: TaskMatchIdentity"
+    )
+    last_sliced_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the runner last did a slice of work for this task. "
+        "Round-robins fairly between identities.",
+    )
+
+    class Meta:
+        db_table = "testbooks_backgroundtask"
+
+    def __str__(self):
+        # in_book is nullable, so do not assume it: an admin list page must not raise.
+        where = (
+            self.in_book.machine_name
+            if self.in_book_id
+            else (self.title or f"task {self.pk}")
+        )
+        return f"{self.goal.title()}: {where}"
+
+    def section_jobs(self):
+        return self.jobs.filter(in_section__isnull=False).order_by(
+            "in_section__path_full"
+        )
+
+    def get_match_identity_obj(self):
+        if not self.match_identity:
+            return None
+        return self.TaskMatchIdentity.model_validate(self.match_identity)
+
+
+class BackgroundJob(models.Model):
+    """One slice of a task, almost always scoped to a single section."""
+
+    class JobGatherInfoStatus(BaseModel):
+        """
+        The cursor the runner walks. Documentation of the real shape -- nothing
+        validates against it, and it should stay that way until the runner stops
+        using `None`.
+
+        `None` on either cursor means "not yet seeded" and `[]` means "done"; the
+        seeding is lazy so that a job can be created before anyone has counted
+        the work in its section. That is why both are Optional rather than
+        defaulting to an empty list, which would read as "done".
+
+        `pyramid_attempts` is the odd one out: it is not a cursor. The pyramid
+        phase recomputes its itinerary from the live tree every tick and takes
+        the first step still needed, so there is no order to remember -- only how
+        many times each step has failed, which is what bounds the retries.
+        """
+
+        phase: Optional[
+            Literal[
+                "blocks_summarize",
+                "blocks_find_facets",
+                "section_cluster_findings",
+                "section_find_facets",
+                "section_essentials",
+                "section_essentials_pyramid",
+            ]
+        ] = None
+        remaining_facets: Optional[List[str]] = None  # machine_name_plural
+        remaining_blocks: Optional[List[str]] = None  # LSContent.path_id
+        # 'down:<path_full>' / 'up:<path_full>' -> failures
+        pyramid_attempts: Optional[Dict[str, int]] = None
+
+    class JobMatchIdentityStatus(BaseModel):
+        """
+        Per-section cursor for a match-identity job: the contexts in this section
+        still to be triaged against the identity. Same None/[] convention.
+        """
+
+        remaining_context_ids: Optional[List[int]] = None
+
+    of_task = models.ForeignKey(
+        BackgroundTask, on_delete=models.CASCADE, related_name="jobs"
+    )
+    in_section = models.ForeignKey(
+        "vault.LSSection",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="background_jobs",
+    )
+
+    gather_info_status = models.JSONField(
+        default=defaults.gather_info_status,
+        help_text="Pydantic model: JobGatherInfoStatus",
+    )
+    match_identity_status = models.JSONField(
+        default=defaults.match_identity_status,
+        help_text="Pydantic model: JobMatchIdentityStatus",
+    )
+
+    started_at = models.DateTimeField(null=True, blank=True)
+    stopped_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "testbooks_backgroundjob"
+
+    def __str__(self):
+        # in_section is nullable, so do not assume it.
+        where = (
+            self.in_section.path_full if self.in_section_id else f"job {self.pk}"
+        )
+        return f"{self.of_task.goal.title()}: {where}"
