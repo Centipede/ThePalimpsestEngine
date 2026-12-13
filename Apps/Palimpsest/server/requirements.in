@@ -36,6 +36,15 @@ pgvector
 # lists from quietly becoming something else.
 pydantic
 
+# curation.locate_quote: finding a quote in the paragraph it was copied from,
+# allowing for the small edits a language model makes while copying. Pure
+# Python, wheels for everything.
+fuzzysearch
+
+# Two outbound GETs to wikidata.org, with explicit timeouts. Nothing else in
+# this codebase talks to the network.
+requests
+
 # The Vite dev server is a different origin during development. Same-origin in
 # the container, where nginx serves both the built app and the API.
 django-cors-headers

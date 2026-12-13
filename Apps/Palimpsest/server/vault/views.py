@@ -12,7 +12,7 @@ carry most of the weight:
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.response import Response
 
-from vault import trees
+from vault.tools import trees
 from vault.models import Author, Book, Topic
 from vault.serializers import AuthorSerializer, BookSerializer, TopicSerializer
 

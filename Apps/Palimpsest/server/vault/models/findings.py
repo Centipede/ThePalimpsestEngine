@@ -387,17 +387,28 @@ class FindingCandidate(models.Model):
         return f"candidate {self.pk}: {self.verdict}"
 
 
-def derive_finding_scope(*, in_block=None, in_segment=None):
+def derive_finding_scope(in_block=None, in_section=None):
     """
-    Which scope an occurrence belongs to, from where it was found.
+    The scope a finding's own pointers imply -- one definition, every writer.
 
-    A block means content scope, a segment without a block means segment scope,
-    and neither means the section was read whole. One place, because three call
-    sites used to decide it separately and a disagreement here shows up as
-    findings that the reader silently filters out.
+    The column needs a default, and no single default is correct: 'section'
+    mislabels a block finding and 'content' mislabels a section finding. So every
+    creation site states the scope, and this is the only place that decides what
+    it should be. Two call sites used to decide it separately, and a disagreement
+    here shows up as findings the reader silently filters out.
+
+    Only the **presence** of each pointer is inspected, never its value, so a
+    caller doing a bulk update can ask what the rule says by passing any
+    non-None stand-in.
+
+    There is no segment branch, even though `Scope.SEGMENT` exists: nothing
+    writes a segment-level finding yet. The choice is in the model because
+    production's column has it, not because anything here can produce one.
     """
     if in_block is not None:
         return FindingOccurrence.Scope.CONTENT
-    if in_segment is not None:
-        return FindingOccurrence.Scope.SEGMENT
+    if in_section is not None:
+        return FindingOccurrence.Scope.SECTION
+    # No pointers at all: nothing better to say, and the column has always
+    # meant this.
     return FindingOccurrence.Scope.SECTION
