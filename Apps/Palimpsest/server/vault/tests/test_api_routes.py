@@ -1,0 +1,358 @@
+"""
+The route table, the 501s, search and the Wikidata lookup.
+
+What this module is really about is **the answers given to requests this backend
+cannot fulfil.** Three different answers, and the difference between them is the
+whole point:
+
+  * a route that exists and works -> 200;
+  * a route that exists and needs something this backend has not got -> 501
+    **with a reason naming what is missing**, because a staff user will press the
+    button and that sentence is their entire experience of the feature;
+  * a route the frontend never calls -> 501 from the catch-all, with the path,
+    rather than Django's HTML 404, which is indistinguishable from a routing
+    mistake.
+"""
+
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.urls import reverse
+from rest_framework.test import APIClient, APITestCase
+
+from vault.tests import factories
+
+
+class RoutesTestCase(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        users = get_user_model().objects
+        cls.reader = users.create_user(username="reader", password="x")
+        cls.curator = users.create_user(username="curator", password="x", is_staff=True)
+        cls.facet = factories.make_facet()
+        cls.book = factories.make_book(sections=1)
+        cls.section = cls.book.sections.get(path_full="main.ch1")
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.reader)
+
+    def as_curator(self):
+        client = APIClient()
+        client.force_authenticate(user=self.curator)
+        return client
+
+
+class NotMigratedTests(RoutesTestCase):
+    def section_kwargs(self):
+        return {"bookmn": self.book.machine_name, "secpf": "main.ch1"}
+
+    def test_each_staff_button_answers_501_with_its_own_reason(self):
+        """
+        Not the generic sentence. Each of these is a button in the staff UI, and
+        a reason that merely says "not migrated" has not answered the person who
+        pressed it.
+        """
+        cases = {
+            reverse("facet-query-populate", kwargs={"pk": self.facet.pk}): "language model",
+            reverse("section-start-gather-info", kwargs=self.section_kwargs()): "background worker",
+            reverse("section-start-essentials-pyramid", kwargs=self.section_kwargs()): "background worker",
+            reverse(
+                "content-run-gather-info",
+                kwargs={**self.section_kwargs(), "blockpi": "0.p"},
+            ): "language model",
+            reverse("found-identity-start-scan", kwargs={"pk": 1}): "identity scan",
+            reverse("found-identity-rebuild-dossier", kwargs={"pk": 1}): "language model",
+        }
+
+        client = self.as_curator()
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                response = client.post(url, {}, format="json")
+                self.assertEqual(response.status_code, 501)
+                self.assertIn(expected, response.json()["detail"])
+
+    def test_a_reasoned_501_still_requires_authentication(self):
+        """
+        These stand in for real staff endpoints. Answering them to a stranger
+        would say more about the system than a stranger should learn.
+        """
+        anonymous = APIClient()
+        url = reverse("section-start-gather-info", kwargs=self.section_kwargs())
+        self.assertEqual(anonymous.post(url, {}, format="json").status_code, 401)
+
+    def test_an_unrouted_path_answers_501_with_the_path(self):
+        """
+        Rather than an HTML 404. These are the endpoints the frontend does not
+        call -- search-ai, the page view, the wikipedia and wiktionary lookups --
+        and falling through is the right answer for them.
+        """
+        for path in (
+            "/api/vault/search/",
+            "/api/vault/search-ai/",
+            f"/api/vault/book/{self.book.machine_name}/page/12/",
+            "/api/vault/lookup/wikipedia/",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 501)
+                self.assertIn(path, response.json()["error"])
+
+    def test_the_catch_all_answers_without_authentication(self):
+        """
+        It says nothing but "this path is not here", which is not a secret, and
+        a 401 would be a worse answer to a routing question.
+        """
+        anonymous = APIClient()
+        self.assertEqual(anonymous.get("/api/vault/nonsense/").status_code, 501)
+
+
+class MaintenanceRouteTests(RoutesTestCase):
+    def section_kwargs(self):
+        return {"bookmn": self.book.machine_name, "secpf": "main.ch1"}
+
+    def test_the_three_answerable_maintenance_routes_need_staff(self):
+        urls = [
+            reverse("section-active-background-task", kwargs=self.section_kwargs()),
+            reverse("section-pyramid-status", kwargs=self.section_kwargs()),
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 403)
+                self.assertEqual(self.as_curator().get(url).status_code, 200)
+
+    def test_remove_records_needs_staff(self):
+        url = reverse("section-remove-records", kwargs=self.section_kwargs())
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, 403)
+        self.assertEqual(
+            self.as_curator().post(url, {}, format="json").status_code, 200
+        )
+
+    def test_active_background_task_is_empty_when_nothing_ran(self):
+        """
+        Which is the truth here: nothing in this backend runs a worker, so the
+        pane shows "no task" and is right to.
+
+        An **empty body**, which is what `Response(None)` renders and what the
+        old server sent. SectionAdminInfoPanel reads it with `jsonOrNull`, so
+        this is the shape it is built for; sending a literal `null` instead
+        would also work, and sending `{}` would not.
+        """
+        url = reverse("section-active-background-task", kwargs=self.section_kwargs())
+        response = self.as_curator().get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"")
+
+    def test_the_pyramid_status_reports_without_making_a_model_call(self):
+        url = reverse("section-pyramid-status", kwargs=self.section_kwargs())
+        payload = self.as_curator().get(url).json()
+        self.assertEqual(payload["root"], "main.ch1")
+        self.assertIn("steps_remaining", payload["totals"])
+
+    def test_removing_a_sections_findings_clears_the_matching_flag(self):
+        """
+        The half that matters as much as the deleting: a flag left standing is a
+        claim that the work is done, and the next run never looks again.
+        """
+        from vault.models import SectionInfoRecord
+        from vault.tools import manifests
+
+        factories.make_finding(self.section, self.facet)
+        factories.make_manifest(
+            self.section, facets=["people"], facet_contexts=["people"]
+        )
+
+        response = self.as_curator().post(
+            reverse("section-remove-records", kwargs=self.section_kwargs()),
+            {"content": {"facets": ["people"], "essentials": []}},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["deleted_counts"]["finding_occurrences"], 1)
+        completed = manifests.read_completed(SectionInfoRecord, self.section)
+        self.assertEqual(completed["facet_contexts"], [])
+
+    def test_an_identified_group_is_preserved_and_reported(self):
+        """
+        The identity on a group is human-made work. What a rule kept comes back
+        in preserved_counts, so a caller who finds the group still there need
+        not go looking for a bug.
+        """
+        identity = factories.make_identity(facet=self.facet)
+        factories.make_finding(self.section, self.facet, identity=identity)
+
+        response = self.as_curator().post(
+            reverse("section-remove-records", kwargs=self.section_kwargs()),
+            {"contexts": {"facets": ["people"], "include_identified": False}},
+            format="json",
+        )
+
+        payload = response.json()
+        self.assertEqual(payload["preserved_counts"]["identified_contexts"], 1)
+        self.assertEqual(payload["deleted_counts"]["finding_contexts"], 0)
+
+    def test_removing_an_absorbed_digest_restores_the_own_text_version(self):
+        """
+        Not a deletion: the row stays and goes back to describing the section
+        alone, as a complete set -- an absorbed caption above an own-text theme
+        would be worse than either.
+        """
+        digest = factories.make_digest(
+            self.section, absorbed=True, caption="The whole part"
+        )
+        digest.own_caption = "This chapter alone"
+        digest.save(update_fields=["own_caption"])
+
+        response = self.as_curator().post(
+            reverse("section-remove-records", kwargs=self.section_kwargs()),
+            {"section": {"essentials": ["absorbed"], "facets": []}},
+            format="json",
+        )
+
+        self.assertEqual(response.json()["restored_counts"]["absorbed_digests"], 1)
+        digest.refresh_from_db()
+        self.assertEqual(digest.caption, "This chapter alone")
+        self.assertIsNone(digest.absorbed_at)
+
+
+class SearchTests(RoutesTestCase):
+    def url(self):
+        return reverse("search-corpus")
+
+    def corpus(self):
+        return {
+            "op_kind": "picking",
+            "steps": [
+                {
+                    "strategy": "include",
+                    "expansion": "descendants",
+                    "properties": "contents",
+                    "selection": [
+                        {
+                            "obj_kind": "book",
+                            "id": self.book.pk,
+                            "abbrev": self.book.abbrev,
+                            "machine_name": self.book.machine_name,
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_no_corpus_answers_no_hits_rather_than_searching_everything(self):
+        """
+        Deliberate. Searching the whole library because the reader had selected
+        nothing would be the one answer they did not ask for.
+        """
+        response = self.client.post(
+            self.url(), {"expression": "harbour"}, format="json"
+        )
+        self.assertEqual(response.json(), {"hits": []})
+
+    def test_no_expression_answers_no_hits(self):
+        response = self.client.post(
+            self.url(), {"corpus": self.corpus()}, format="json"
+        )
+        self.assertEqual(response.json(), {"hits": []})
+
+    def test_a_valid_corpus_searches_and_answers_in_hits(self):
+        response = self.client.post(
+            self.url(),
+            {"expression": "harbour", "corpus": self.corpus()},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("hits", response.json())
+
+    def test_a_malformed_corpus_is_a_400(self):
+        response = self.client.post(
+            self.url(),
+            {"expression": "harbour", "corpus": {"op_kind": "telepathy"}},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_an_unmigrated_search_operator_answers_501(self):
+        """
+        Not an empty hit list, which would read as "the corpus contains no
+        match" -- a lie about the library.
+        """
+        response = self.client.post(
+            self.url(),
+            {
+                "expression": "harbour",
+                "corpus": {
+                    "op_kind": "search_semantic_vector",
+                    "query": "harbour",
+                    "input_types": ["section"],
+                    "output_type": "content",
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 501)
+        self.assertIn("embedding model", response.json()["detail"])
+
+    def test_a_hit_carries_everything_the_result_row_renders(self):
+        """
+        The expression matches nothing because the fixture leaves search_pg_fts
+        NULL -- so the shape is checked by filling it the way the ingest does.
+        """
+        from django.contrib.postgres.search import SearchVector
+
+        self.section.contents.update(
+            search_pg_fts=SearchVector("content_text", config="english")
+        )
+
+        response = self.client.post(
+            self.url(),
+            {"expression": "harbour", "corpus": self.corpus()},
+            format="json",
+        )
+        hits = response.json()["hits"]
+        self.assertTrue(hits, "the fixture prose should contain the search term")
+        hit = hits[0]
+        self.assertEqual(
+            set(hit),
+            {
+                "in_book",
+                "by_author",
+                "in_section",
+                "in_block",
+                "in_block_pi",
+                "on_page",
+                "published",
+                "book_thumbnail_url",
+                "html_highlighted",
+                "rank",
+            },
+        )
+        self.assertIn("<em>", hit["html_highlighted"])
+        self.assertEqual(hit["in_section"]["path_coded"], "Chapter 1")
+
+
+class WikidataLookupTests(RoutesTestCase):
+    def test_a_search_passes_the_facet_through(self):
+        with mock.patch(
+            "vault.tools.wikidata.search",
+            return_value=({"results": [], "totalhits": 0}, None),
+        ) as search:
+            response = self.client.get(
+                reverse("lookup-wikidata"), {"q": "hyde", "facet": "person"}
+            )
+        self.assertEqual(response.status_code, 200)
+        search.assert_called_once_with("hyde", facet="person")
+
+    def test_an_outage_answers_503_not_500(self):
+        """
+        Nothing is wrong with this server, and the message says so -- so the
+        reader knows to try again rather than report a bug.
+        """
+        with mock.patch(
+            "vault.tools.wikidata.search",
+            return_value=(None, "The Wikidata lookup is unavailable: timed out"),
+        ):
+            response = self.client.get(reverse("lookup-wikidata"), {"q": "hyde"})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("unavailable", response.json()["error"])

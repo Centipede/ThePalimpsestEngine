@@ -52,14 +52,24 @@ def language_name(code):
     return LANGUAGE_NAMES.get(code.strip().lower(), code)
 
 
+#: What an unrecognised language is searched with. See postgres_fts_config.
+UNSTEMMED = "simple"
+
+
 def postgres_fts_config(code):
     """
-    The Postgres text-search configuration for a language, or None.
+    The Postgres text-search configuration for a language.
 
-    None means "do not stem": the caller should use 'simple', which lowercases
-    and splits and nothing else. That is a worse search than a stemmed one and a
-    far better one than stemming English text with Danish rules.
+    An unknown code gets **'simple'**, which lowercases and splits and nothing
+    else. That is a worse search than a stemmed one and a far better one than
+    stemming Danish text with English rules.
+
+    'simple' rather than the old None, which is the same mistake one level down:
+    `SearchQuery(config=None)` does not mean "do not stem", it means "use
+    Postgres's `default_text_search_config`" -- English on every installation
+    anyone has configured. Returning the configuration explicitly is the only
+    way the caller gets what this docstring promises.
     """
     if not code:
-        return None
-    return POSTGRES_FTS_CONFIGS.get(code.strip().lower())
+        return UNSTEMMED
+    return POSTGRES_FTS_CONFIGS.get(code.strip().lower(), UNSTEMMED)

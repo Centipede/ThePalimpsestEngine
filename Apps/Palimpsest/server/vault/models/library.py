@@ -107,5 +107,38 @@ class Book(models.Model):
         # model and surprises .values_list().distinct(). The ordering the API
         # promises lives on BookViewSet.queryset, where it is visible.
 
+    def pages_ordered(self):
+        return self.pages.order_by("page_number")
+
+    def page_ranges(self):
+        """
+        The book's pages as '1-240', or '1-12, 15-240' where a scan is missing.
+
+        One query, and the fallback rather than the usual path: a list view
+        hands the numbers over pre-aggregated through `agg_page_numbers`,
+        because this method called once per book is one scan per row. The
+        serializer prefers the annotation and lands here only on a detail view,
+        where there is exactly one book.
+        """
+        from vault.tools.paths import format_numbers_as_ranges
+
+        return format_numbers_as_ranges(
+            self.pages_ordered().values_list("page_number", flat=True)
+        )
+
+    def get_thumbnail_url(self):
+        """
+        The cover, from the uploaded file if there is one and the remote URL
+        otherwise, or None.
+
+        The uploaded file wins because it is the one this system controls; the
+        remote URL is a borrowed address that can go away.
+        """
+        if self.thumbnail_local:
+            return self.thumbnail_local.url
+        if self.thumbnail_url:
+            return self.thumbnail_url
+        return None
+
     def __str__(self):
         return self.title

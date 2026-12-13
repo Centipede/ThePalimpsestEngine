@@ -318,25 +318,41 @@ relation and the frontend already prefers it.
 
 `server/vault/compat.py` holds, and is the **only** place that holds:
 
-- the constant `facet_applications_cascaded` field, if taken,
-- a `FacetQueryStubView` returning a literal `[]`,
-- the `501` not-migrated catch-all,
+- `study_references()` — the three study-reference keys on `Book` and on every section: `null` when
+  not requested and `[]` when requested, which is the old contract for an authenticated reader with
+  none. True here: there are none.
+- `ConstantListField`, now used for **`articles` on `FoundIdentity`** — `FindingArticle` is deferred
+  by decision, not missing by accident, and the frontend types it `any[]` but never reads it.
+- a note on **`SearchBlock.of_qa`**, which is not a stub but a *silently incomplete answer*: the
+  column exists in production and this model does not carry it, so search blocks derived from a
+  reader's own questions are invisible to corpus search.
+- `NotMigratedView`, the `501` catch-all, and `NotMigratedReasonView`, which carries a reason for the
+  six staff buttons that need a model or the worker.
 - a module docstring listing exactly what each stub stands in for and what will replace it.
 
-**Deleting that one file is the end of the migration.** The file *is* the TODO list — far better than
-TODO comments scattered across `serializers.py`, `views.py` and `models.py`, which outlive their
-truth.
+**Gone from it, because the real thing arrived:** the constant `facet_applications_cascaded` (now the
+real cascade in `serializers/library.py`) and `FacetQueryStubView` (now the real viewset).
 
-### The `/facet-query/` 404
+**Deleting that one file is the end of the migration.** The file *is* the TODO list — far better than
+TODO comments scattered across the serializers and views, which outlive their truth.
+
+> One trap, found by a test. `ConstantListField.get_attribute` must return `[]`, not `None`. DRF's
+> `Serializer.to_representation` checks the attribute for `None` and emits `null` **without calling
+> the field's own `to_representation`** — so a field that returns `None` there serializes as `null`,
+> which is the one value this field exists not to be.
+
+### The `/facet-query/` 404 — settled, and the stub is gone
 
 `BookListView.vue:347` calls `facetsStore.fetchFacetQueries()` on Study Home mount. On the new server
 that 404s. The store catches it (`stores/facets.ts:44-52`) into its **own** `error`, and
 `BookListView`'s `showError` reads the **library** store's error (`:229`) — so the screen still
 renders correctly. You get a console line and no facet chips.
 
-Serve `[]` from `vault/compat.py` as a 4-line `APIView`. It keeps Study Home clean, and because it
-lives in the quarantine file it cannot be mistaken for real functionality. **Do not create a
-`FacetQuery` model to solve this.**
+That was the reasoning while facets were not migrated, and the four-line stub did the job. **Both
+are now obsolete:** `FacetQuery` and `FacetApplication` are migrated, `/facet-query/` is a real
+viewset with the staff editor's full payload, and `?stats=1` on the detail gives the two counts.
+`FacetQueryStubView` has been deleted. The warning it carried — *do not create a model to solve a
+console line* — was right at the time and is recorded here because the next stub will face it again.
 
 ### Serializer and viewset discipline
 
@@ -424,7 +440,16 @@ Apps/Palimpsest/
 │   │   ├── models/              library pages structure inforecords essentials
 │   │   │                        facets findings background search + defaults
 │   │   ├── admin/               one module per subject, same split as models
-│   │   ├── serializers.py  views.py  urls.py  auth.py
+│   │   ├── tools/               the pure logic — NO model client imports here
+│   │   │                        trees paths languages manifests quotes curation
+│   │   │                        decisions pyramid essentials wikidata corpus/
+│   │   ├── serializers/         library structure essentials facets findings
+│   │   │                        background
+│   │   ├── views/               library structure facets findings identities
+│   │   │                        candidates maintenance search lookups filters
+│   │   ├── urls.py              every route, in one place
+│   │   ├── pagination.py        opt-in paging with a ceiling
+│   │   ├── auth.py              token issuing
 │   │   ├── compat.py            every stub, nothing else; delete at the end
 │   │   ├── migrations/          0001_initial, 0002_structure_and_findings
 │   │   ├── management/commands/ vault_schema_check, make_dummy_library
@@ -453,7 +478,9 @@ collection, and copyright is the stated reason this system is single-tenant.
 
 `Apps/Palimpsest/.env` is read by **Docker Compose** for `${VAR}` interpolation in
 `docker-compose.yml`. `docker/env/*.env` are passed to containers via `env_file:`. Different
-mechanisms.
+mechanisms. The API's database endpoint (`POSTGRES_HOST` and `POSTGRES_PORT`) belongs in
+`docker/env/postgres.env`; values in the root `.env` are not passed through unless explicitly
+referenced by Compose.
 
 **Do not install `python-dotenv` and do not load any `.env` inside Django.** In the old project,
 `.env` was loaded with `override=True` and silently beat the compose `env_file` values — a genuinely
@@ -781,6 +808,7 @@ before any backend exists.
 | **5** | Models and migrations (+ `admin/`) | `migrate` clean on a **dropped volume** (proves the extension and collation ordering); `\dx` shows `ltree` and `vector`; **`vault_schema_check` reports no absent table and no absent column** — the check that makes phase B possible |
 | **6** | Auth: `authtoken`, `ObtainTokenWithStaff` → `{token, is_staff}` | `/api/vault/auth/` returns both keys; then `/testbooks/api/v1/auth/` returns the same — **first proof the rewrite works** |
 | **7** | Serializers, viewsets, pagination, ordering, middleware, `compat.py` | all four endpoints answer on both paths; `/topic/?tree=1` returns **roots only** |
+| **7b** | `tools/`, then `serializers/`, `views/`, `urls.py` — the rest of the library API | `manage.py test vault service` green; **the two `assertNumQueries` gates hold and do not move when the fixture grows**; the LLM-boundary grep returns nothing but the docstring stating the rule; every one of the six 501 routes answers with its own reason |
 | **8** | Dummy data (`make_dummy_library`) | the own database fills; `/django-admin/` opens every registered model; the command **refuses** with `PALIMPSEST_DB_MODE=shared`, and refuses a non-empty database without `--wipe`. There is no seeder — see §9 |
 | **9** | Payload parity against the diff harness below | diff empty modulo the documented exclusions, **and the `machine_name` ordering list byte-identical** |
 | **10** | Flip, live (phase A) | the §11 checklist end to end, including the revert |
@@ -788,6 +816,20 @@ before any backend exists.
 
 Phase 5's `\dt` check is now `manage.py vault_schema_check`, which does the same comparison for
 every table at once and works in shared mode too — see §12.
+
+Phase 7b found three defects by running, all of them the kind a payload diff cannot see:
+
+1. The table of contents cost **one extra query per chapter**, because the tree serializer walked
+   `ancestors()` for each section's coded path. The structure view now resolves the whole book's
+   coded paths with `paths.coded_path_map` in one query. Caught by the query-count gate.
+2. The section payload cost **two extra queries per paragraph**, from `.first()` on each block's
+   digest and outline — `first()` adds a slice, which makes Django ignore a prefetch cache. The
+   serializer now reads `.all()` and the view prefetches both relations.
+3. `ConstantListField` serialized as `null` rather than `[]` — see §4.
+
+The first two are why the gates assert an **exact** number and then assert it again against a larger
+fixture. An inequality would not have caught either: going from a constant to one-per-section still
+satisfies "fewer than fifty".
 
 **Later, not this milestone:** sweep the remaining ~62 strings into one module, fix the 5 test
 assertions, set `LEGACY_ALIASES=0`, confirm nothing 404s, then delete
@@ -820,6 +862,29 @@ done
 - [ ] Canonical and legacy paths return byte-identical bodies on the new server.
 - [ ] `curl -i` on the new server shows `X-Palimpsest-Backend: vault`; the old server shows no such
       header.
+
+Extend the harness to the endpoints phase 7b added — the ones with flags are the ones worth
+diffing, because the flags are where a key goes missing:
+
+- [ ] `/book/<mn>/structure/?tree_depth=5&qas=1&conversations=1&studynotes=1&ref_title=1&pageinfo=1&path_coded=1&pm=1`
+- [ ] `/book/<mn>/section/<pf>/?sec_info=essentials,findings,pm&cont_info=essentials,findings,emphasis,pm&path_coded=1&pageinfo=1&ancestors=1`
+- [ ] `/book/<mn>/section/<pf>/info/`, and the facet, identity and candidate lists.
+- [ ] `jq 'length'` on the section list inside `/structure/` identical old vs new — the roots-only
+      class of mistake, one level up.
+
+Differences confined to: the three study-reference keys, `articles`, and the documented omissions.
+
+### Query counts — the property a payload diff cannot see
+
+Asserted in `vault/tests/test_api_structure.py`, and the two numbers are exact on purpose.
+
+- [ ] `/structure/?tree_depth=5&pageinfo=1&pm=1&path_coded=1` is **13 queries**, and still 13 for a
+      book with three times the chapters.
+- [ ] The full section payload is **26 queries**, and still 26 when the chapter has three times the
+      paragraphs or four times the findings.
+
+If either number has to change, the question to answer first is whether it grew with the size of
+the fixture. If it did, that is the regression, not the number.
 
 ### Schema agreement
 
@@ -887,8 +952,10 @@ vector column round-tripping. Do the volume drop anyway, for the entrypoint:
 ### Phase B — live production data, read-only first
 
 - [ ] Create a **`SELECT`-only** role on the old Postgres for the new Django.
-- [ ] Point `docker/env/postgres.env` at the production host with that role; set
-      `PALIMPSEST_DB_MODE=shared`; bring up **without** `--profile own-db`.
+- [ ] Point `docker/env/postgres.env` at the database endpoint reachable from the API container
+      with that role. On Docker Desktop, a host-published database uses `host.docker.internal`
+      and its host-published port, not `localhost`; set `PALIMPSEST_DB_MODE=shared` in
+      `docker/env/django.env`; bring up **without** `--profile own-db`.
 - [ ] The entrypoint prints the "skipping migrate" message.
 - [ ] `docker compose exec api python manage.py migrate` — confirm it **refuses** with a
       `CommandError` naming `PALIMPSEST_DB_MODE=shared`, and that

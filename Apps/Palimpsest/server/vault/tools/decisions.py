@@ -269,7 +269,9 @@ def match_status_for_identity(identity):
 
 def pending_candidate_counts(contexts):
     """
-    The chip numbers for a page full of grouped findings, in two queries flat.
+    The chip numbers for a page full of grouped findings, in **at most two
+    queries** -- one per kind of question below, and only for the kinds the page
+    actually asks. A page of forty groups costs the same as a page of one.
 
     "Leopold I (3/72)": 3 proposals the compare pass has scrutinised and a human
     can decide now, 72 still sitting at the coarse triage score. Only pending

@@ -24,6 +24,7 @@ changes one field.
 from vault.models import (
     Author,
     Book,
+    ContentInfoRecord,
     EssentialApplication,
     EssentialDigest,
     EssentialOutline,
@@ -307,7 +308,7 @@ def make_root_segment(section, contents):
     return segment
 
 
-def make_manifest(section, *, facets=(), essentials=()):
+def make_manifest(section, *, facets=(), facet_contexts=(), essentials=()):
     """
     A section's processing manifest.
 
@@ -315,23 +316,65 @@ def make_manifest(section, *, facets=(), essentials=()):
     nothing has been generated. Pass names in to say work is done -- that is the
     whole convention, and a test for invalidation sets them and then checks they
     are gone.
+
+    **Idempotent, by `update_or_create`.** A section has exactly one processing
+    manifest; every reader finds it with `.first()`. `make_book` already gives
+    each chapter an empty one, so a plain `create` here would make a second and
+    the test would then be reading the empty one -- a fixture bug that looks
+    exactly like the invalidation failing.
     """
     manifest = SectionInfoRecord.ProcessingManifest()
     manifest.completed.facets = list(facets)
+    manifest.completed.facet_contexts = list(facet_contexts)
     manifest.completed.essentials = list(essentials)
-    return SectionInfoRecord.objects.create(
+    record, _ = SectionInfoRecord.objects.update_or_create(
         of_section=section,
-        of_section_pf=str(section.path_full),
-        in_book_mn=section.of_book.machine_name,
         kind=SectionInfoRecord.Kind.PROCESSING_MANIFEST,
+        defaults={
+            "of_section_pf": str(section.path_full),
+            "in_book_mn": section.of_book.machine_name,
+            "content_js": manifest.model_dump(mode="json"),
+        },
+    )
+    return record
+
+
+def make_content_manifest(content_block, *, facets=(), essentials=()):
+    """
+    A content block's processing manifest.
+
+    The block-level twin of `make_manifest`. A block's manifest has no
+    `facet_contexts`: clustering is a section-level result, so the model's own
+    PMCompleted does not carry the field.
+    """
+    manifest = ContentInfoRecord.ProcessingManifest()
+    manifest.completed.facets = list(facets)
+    manifest.completed.essentials = list(essentials)
+    return ContentInfoRecord.objects.create(
+        of_content=content_block,
+        of_content_pi=content_block.path_id,
+        in_section_pf=str(content_block.in_section.path_full),
+        in_book_mn=content_block.in_section.of_book.machine_name,
+        kind=ContentInfoRecord.Kind.PROCESSING_MANIFEST,
         content_js=manifest.model_dump(mode="json"),
     )
 
 
-def make_digest(section, *, caption="A quiet harbour", absorbed=False, **kwargs):
+def make_digest(section, *, caption="A quiet harbour", absorbed=False, own=None, **kwargs):
     """
-    A section digest. `absorbed=True` fills the own_* set as well, which is the
-    only state in which the two halves are both meaningful.
+    A section digest, in one of the three states a real one can be in.
+
+    Plain: a **legacy** digest, written before the pyramid existed. No `own_*`
+    values, which is precisely what `has_own_representation` reads to find the
+    old ones -- the manifest cannot tell you, since it says 'digest' and is not
+    wrong.
+
+    `own=True`: the pyramid's downward step has run. The five prose fields and
+    their `own_*` copies agree, and `absorbed_at` is unset: this describes the
+    section alone.
+
+    `absorbed=True`: the upward step has run too. Implies `own`, because an
+    absorbed digest without an own-text copy to fall back to cannot be undone.
     """
     from django.utils import timezone
 
@@ -345,8 +388,9 @@ def make_digest(section, *, caption="A quiet harbour", absorbed=False, **kwargs)
     fields.update(kwargs)
     if absorbed:
         fields["absorbed_at"] = timezone.now()
+    if absorbed or own:
         for key in ("caption", "theme", "prose_summary", "brief_summary", "llm_summary"):
-            fields[f"own_{key}"] = fields[key]
+            fields.setdefault(f"own_{key}", fields[key])
     return EssentialDigest.objects.create(
         in_section=section,
         in_section_pf=str(section.path_full),

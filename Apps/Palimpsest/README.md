@@ -15,9 +15,14 @@ The plan this implements, including the reasoning and the traps, is
 | `docker/` | Dockerfiles, entrypoint, nginx config, env examples |
 | `server/` | the Django source root, bind-mounted to `/app` |
 | `server/service/` | project package: settings, urls, db router, middleware |
-| `server/vault/` | the library app — `Author`, `Book`, `Topic` |
-| `server/study/` | registered but empty; the next milestone lands here |
+| `server/vault/` | the library app: the books, their structure, and what has been found in them |
+| `server/vault/models/` | 26 models, mapped onto the live `testbooks_*` tables |
+| `server/vault/tools/` | the pure logic. **Nothing here imports a model client** |
+| `server/vault/serializers/` | the payloads, with explicit field lists throughout |
+| `server/vault/views/` | the endpoints, grouped by what they serve |
+| `server/vault/urls.py` | every route, in one place |
 | `server/vault/compat.py` | every compatibility stub, and nothing else |
+| `server/study/` | registered but empty; the next milestone lands here |
 | `web/index.html` | the SPA shell nginx serves. **Not** in `static/` — see below |
 | `static/` | Vite build output, gitignored, wiped by every frontend build |
 | `media/`, `seed/` | gitignored: uploads, and the library dump |
@@ -109,9 +114,20 @@ Two things to expect when you flip, neither of which is a bug:
    that it works — so you will land on `/study` apparently logged in, with every
    request 401ing. (In shared-database mode the token does work, and that is the
    point of the test.)
-2. **Book detail, search and the staff screens fail with `501 not migrated`.**
-   That is deliberate: those endpoints are still on the old server, and a legible
-   501 beats an opaque 404. It is the migration-progress indicator.
+2. **The buttons that start generated work answer `501`, each with a reason.**
+   Six of them: drafting a facet's prompts, starting a gather-info or
+   essentials-pyramid job, running gather-info on one paragraph, starting an
+   identity scan, and rebuilding a dossier. All six need a language model or the
+   background worker, and neither is part of this backend. The reason string
+   says which, because a staff user will press the button.
+
+   Everything that only reads, or only moves rows, is here and works: the table
+   of contents, the section, its findings and essentials, the facet editor, the
+   identity work area with its proposals and verdicts, corpus full-text search,
+   the Wikidata lookup, the pyramid status report, and `remove_records`.
+
+   Anything else under `/api/vault/` answers `501` with its own path, rather
+   than an HTML 404 that looks like a routing bug.
 
 Which backend answered a request is visible in the `X-Palimpsest-Backend`
 response header. The old server has no such header, so its presence is the proof.
@@ -153,9 +169,24 @@ This is the transitional phase: both Djangos live on one database. **Read
 section 2 of the migration document first** — it is the only genuinely dangerous
 part of this work.
 
-In short: set `PALIMPSEST_DB_MODE=shared` and point `postgres.env` at the
-production host, using a **`SELECT`-only role** for the first pass. Then bring
-the stack up *without* `--profile own-db`, so no local Postgres starts at all.
+In short: set `PALIMPSEST_DB_MODE=shared` in `docker/env/django.env` and point
+`docker/env/postgres.env` at the production database, using a **`SELECT`-only
+role** for the first pass. Then bring the stack up *without* `--profile own-db`,
+so no local Postgres starts at all.
+
+The API runs inside Docker, so `localhost` is the API container, not your Mac.
+When the other stack publishes PostgreSQL on the Mac, use Docker Desktop's host
+gateway name and that published port. For example, with a database published on
+port `20302`, set these in `docker/env/postgres.env`:
+
+```dotenv
+POSTGRES_HOST=host.docker.internal
+POSTGRES_PORT=20302
+```
+
+The root `Apps/Palimpsest/.env` is read only for Compose interpolation (ports,
+build settings, and similar); it is not passed into the API container. Put the
+database endpoint in `docker/env/postgres.env` instead.
 
 `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD` must then name the role
 and database on **that** server. The phase-A defaults (`palimpsest`/`palimpsest`)
