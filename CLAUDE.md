@@ -27,6 +27,12 @@ The backend is being migrated **into** this repository, in small steps. The earl
 -   **Maintain Flexibility:** The system favors experimentation and extension. Ensure that entity types, tools, and "observables" are configurable and not hard-coded.
 -   **AetherGraph Split:** Maintain the intentional split between AetherGraph (structure reconstruction) and Palimpsest (study experience).
 
+## Graph Methodology
+
+Machine-processed corpus queries are expressed as a graph of operators evaluated by a machine, with typed data travelling between them — the Houdini/Nuke model, meant literally. **Read `Documentation/Planning/GraphMethodology.md` before changing anything in `Apps/Palimpsest/server/vault/tools/corpus/` or `Apps/Palimpsest-Web/src/types/corpusquery.ts`**, which are two statements of one vocabulary and must be changed together.
+
+It is deliberately not pervasive: it covers corpus retrieval, search, and the material those prepare for LLM conversations — not the rest of the backend. When a new retrieval or search feature comes up, ask whether it should be a graph rather than deciding alone.
+
 ## Key Constraints to Carry Forward
 
 -   **Experimentation over Optimization:** Prioritize a platform that allows for rapid iteration of tools, prompts, and workflows.
