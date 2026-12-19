@@ -38,6 +38,7 @@ from vault.serializers import (
     LSSectionSerializer,
     LSSegmentFatSerializer,
 )
+from vault.studyrefs import study_prefetches
 from vault.tools import trees
 from vault.tools.decisions import pending_candidate_counts
 from vault.tools.paths import coded_path_map
@@ -77,9 +78,33 @@ class BookStructureView(APIView):
         pageinfo = _flag(params, "pageinfo")
         pm = _flag(params, "pm")
 
+        context = {
+            "request": request,
+            "tree_depth": tree_depth,
+            # The reader's own notes, conversations and questions, attached to
+            # the book and to each section. Null in the payload unless asked
+            # for; see vault/studyrefs.py.
+            "qas": _flag(params, "qas"),
+            "conversations": _flag(params, "conversations"),
+            "studynotes": _flag(params, "studynotes"),
+            "ref_title": _flag(params, "ref_title"),
+            "pageinfo": pageinfo,
+            "path_coded": _flag(params, "path_coded"),
+            "pm": pm,
+        }
+
+        # The reader's references, for the book itself. Built here and again
+        # for the sections below rather than once and shared: a Prefetch carries
+        # the queryset it will run and Django rewrites it in place while
+        # resolving, so one instance must not be handed to two querysets. The
+        # reverse accessors happen to be named the same on Book and LSSection,
+        # which is why one builder serves both.
         book = get_object_or_404(
             Book.objects.select_related("by_author").prefetch_related(
-                "topics", "by_authors", "facetapplications"
+                "topics",
+                "by_authors",
+                "facetapplications",
+                *study_prefetches(context),
             ),
             machine_name=bookmn,
         )
@@ -93,23 +118,13 @@ class BookStructureView(APIView):
 
         flows = book.flows.filter(name="main") | book.flows.exclude(name="main")
 
-        context = {
-            "request": request,
-            "tree_depth": tree_depth,
-            # The study flags, which this backend answers with [] -- see
-            # vault/compat.py. Passed through so the keys appear exactly when
-            # the old server put them there.
-            "qas": _flag(params, "qas"),
-            "conversations": _flag(params, "conversations"),
-            "studynotes": _flag(params, "studynotes"),
-            "ref_title": _flag(params, "ref_title"),
-            "pageinfo": pageinfo,
-            "path_coded": _flag(params, "path_coded"),
-            "pm": pm,
-        }
-
         if tree_depth > 0:
-            sections = self._all_sections(book, pageinfo=pageinfo, pm=pm)
+            sections = self._all_sections(
+                book,
+                pageinfo=pageinfo,
+                pm=pm,
+                references=study_prefetches(context),
+            )
             context["sections_by_parent"] = trees.index_sections_by_parent(sections)
             context["sections_pool"] = trees.pool_by_id(sections)
             if context["path_coded"]:
@@ -133,7 +148,7 @@ class BookStructureView(APIView):
             raise ParseError("tree_depth must be an integer")
 
     @staticmethod
-    def _all_sections(book, *, pageinfo, pm):
+    def _all_sections(book, *, pageinfo, pm, references=()):
         """
         Every section of the book, in reading order, fetched once.
 
@@ -161,6 +176,11 @@ class BookStructureView(APIView):
                     to_attr="prefetched_manifest",
                 )
             )
+
+        if references:
+            # Three queries for the reader's references across the whole book,
+            # instead of three per section.
+            sections = sections.prefetch_related(*references)
 
         return list(sections)
 

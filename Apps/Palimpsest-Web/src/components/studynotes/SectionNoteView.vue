@@ -89,8 +89,14 @@ const editingNoteId = ref<number | null>(null);
 const fetchNotes = async () => {
   loading.value = true;
   try {
-    // API supports filtering by in_section_pf as per plan requirements
-    const response = await apiFetch(`/teststudy/api/v1/study-notes/?in_book_mc=${props.book.machine_name}&in_section_pf=${encodeURIComponent(props.section.path_full)}`);
+    // Both halves of the text coordinate, and the server matches them on the
+    // same reference -- so this is the notes filed on *this* section of *this*
+    // book, not the ones that happen to match either.
+    const params = new URLSearchParams({
+      in_book_mn: props.book.machine_name,
+      in_section_pf: props.section.path_full,
+    });
+    const response = await apiFetch(`/teststudy/api/v1/study-notes/?${params}`);
     if (response.ok) {
       notes.value = await response.json();
     }

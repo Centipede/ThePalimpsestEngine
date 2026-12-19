@@ -20,7 +20,7 @@ means "requested and there is nothing", which render differently.
 
 from rest_framework import serializers
 
-from vault.compat import study_references
+from vault.studyrefs import study_references
 from vault.models import ContentInfoRecord, LSContent, LSFlow, LSSection, LSSegment
 from vault.models import FindingOccurrence
 from vault.serializers.essentials import (
@@ -523,16 +523,18 @@ class LSSectionTreeSerializer(serializers.ModelSerializer):
 
         return LSSectionTreeSerializer(children, many=True, context=deeper).data
 
-    # The three study-reference keys. See vault/compat.py: `study` is not
-    # migrated, so these are null when not asked for and [] when asked for.
+    # The three study-reference keys: the reader's own material attached to
+    # this section. Null when not asked for. See vault/studyrefs.py, and note
+    # that the view must attach study_prefetches() or each of these is a query
+    # per section.
     def get_question_answers(self, obj):
-        return study_references(self.context, "qas")
+        return study_references(obj, self.context, "qas")
 
     def get_conversations(self, obj):
-        return study_references(self.context, "conversations")
+        return study_references(obj, self.context, "conversations")
 
     def get_studynotes(self, obj):
-        return study_references(self.context, "studynotes")
+        return study_references(obj, self.context, "studynotes")
 
     def get_info(self, obj):
         if not self.context.get("pm"):

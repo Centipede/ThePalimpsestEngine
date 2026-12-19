@@ -22,7 +22,9 @@ The plan this implements, including the reasoning and the traps, is
 | `server/vault/views/` | the endpoints, grouped by what they serve |
 | `server/vault/urls.py` | every route, in one place |
 | `server/vault/compat.py` | every compatibility stub, and nothing else |
-| `server/study/` | registered but empty; the next milestone lands here |
+| `server/vault/studyrefs.py` | the only place the library reaches into the study side |
+| `server/study/` | the study app: notes, questions, conversations, and the palette |
+| `server/study/models/` | 8 models, mapped onto the live `teststudy_*` tables. Seven of the old app's fifteen are deliberately absent — the package docstring says why each |
 | `web/index.html` | the SPA shell nginx serves. **Not** in `static/` — see below |
 | `static/` | Vite build output, gitignored, wiped by every frontend build |
 | `media/`, `seed/` | gitignored: uploads, and the library dump |
@@ -115,19 +117,27 @@ Two things to expect when you flip, neither of which is a bug:
    request 401ing. (In shared-database mode the token does work, and that is the
    point of the test.)
 2. **The buttons that start generated work answer `501`, each with a reason.**
-   Six of them: drafting a facet's prompts, starting a gather-info or
-   essentials-pyramid job, running gather-info on one paragraph, starting an
-   identity scan, and rebuilding a dossier. All six need a language model or the
-   background worker, and neither is part of this backend. The reason string
-   says which, because a staff user will press the button.
+   Twelve of them now. On the library side, six: drafting a facet's prompts,
+   starting a gather-info or essentials-pyramid job, running gather-info on one
+   paragraph, starting an identity scan, and rebuilding a dossier. On the study
+   side, six more: asking the corpus a question, starting a conversation from
+   one, adding a turn, condensing a context, and the two "write me a caption for
+   this turn" buttons. All twelve need a language model or the background
+   worker, and neither is part of this backend. The reason string says which,
+   because someone will press the button.
 
-   Everything that only reads, or only moves rows, is here and works: the table
-   of contents, the section, its findings and essentials, the facet editor, the
-   identity work area with its proposals and verdicts, corpus full-text search,
-   the Wikidata lookup, the pyramid status report, and `remove_records`.
+   Everything that only reads, or only moves rows, is here and works. On the
+   library side: the table of contents, the section, its findings and
+   essentials, the facet editor, the identity work area with its proposals and
+   verdicts, corpus full-text search, the Wikidata lookup, the pyramid status
+   report, and `remove_records`. On the study side: notes with their references,
+   questions and answers, conversations with their turns, pinning, renaming,
+   deleting, and the highlighter palette.
 
-   Anything else under `/api/vault/` answers `501` with its own path, rather
-   than an HTML 404 that looks like a routing bug.
+   Anything else under `/api/vault/` or `/api/study/` answers `501` with its own
+   path, rather than an HTML 404 that looks like a routing bug. Pen annotations
+   are the one the Vue app may still ask for: that model is not migrated, and
+   the reason is in `server/study/models/__init__.py`.
 
 Which backend answered a request is visible in the `X-Palimpsest-Backend`
 response header. The old server has no such header, so its presence is the proof.
@@ -253,18 +263,49 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO palimpsest_ro;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO palimpsest_ro;
 ```
 
-Grant nothing on sequences: read-only does not need them, and withholding them
-is one more barrier against an accidental `INSERT`. Then run `dbwait` and expect
-exit 0 before bringing the stack up.
+Grant nothing on sequences for the read-only pass: reading does not need them,
+and withholding them is one more barrier against an accidental `INSERT`. Then run
+`dbwait` and expect exit 0 before bringing the stack up.
 
-When you later grant **write** on the five `testbooks_*` tables and
-`django_session`, remember that `default_transaction_read_only` outranks the
-grant and has to be released too, or the write will still fail and look like the
-grant did not work:
+### Granting write
+
+Do this only after the read-only pass has been through the §11 checklist. Three
+things have to be true together, and missing any one of them produces a failure
+that looks like one of the others.
 
 ```sql
+-- 1. The transaction-level block outranks every grant. Leave it on and the
+--    write still fails, with a message about a read-only transaction rather
+--    than about a privilege -- which reads as "the grant did not work".
 ALTER ROLE palimpsest_ro RESET default_transaction_read_only;
+
+-- 2. The tables. Not a hand-written list: it is 26 library tables and 8 study
+--    ones, and a list goes stale the first time a model arrives. Granting on
+--    ALL TABLES is also what makes `django_session` writable, which is what the
+--    Django admin needs to log in.
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public
+    TO palimpsest_ro;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO palimpsest_ro;
+
+-- 3. The sequences. **This is the one that gets forgotten**, because every read
+--    works without it and so does every UPDATE -- only an INSERT touches a
+--    sequence. Without this, creating a note answers 500 with
+--    `permission denied for sequence teststudy_studynote_id_seq` while editing
+--    one succeeds, which is a confusing place to start debugging.
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO palimpsest_ro;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO palimpsest_ro;
 ```
+
+**Still no DDL, ever.** No `CREATE`, no `ALTER`, no ownership. The role writes
+rows into tables the old Django owns and defines; that asymmetry is the whole
+safety model of this phase, and `manage.py migrate` refuses in shared mode so
+nothing in this codebase will try to change it.
+
+The name `palimpsest_ro` stops being accurate here. Renaming the role is a
+cluster-wide `ALTER ROLE ... RENAME` and invalidates its password, so it is not
+worth the outage; leave the name and know what it means.
 
 Migrations are blocked by two independent layers: the entrypoint skips them, and
 `service/management/commands/migrate.py` makes `manage.py migrate` **refuse out
@@ -274,7 +315,10 @@ changes while still recording the migrations as applied, which is worse than
 doing nothing. The file explains it.) **Never try to force `migrate` against
 that database.** Under the read-only role the Django admin
 cannot log in (it writes `django_session`) and `PATCH /book/<mn>/` returns 500;
-both are expected, and the second confirms the role really is read-only.
+both are expected, and the second confirms the role really is read-only. Once
+write is granted, both of those start working — which is the proof in the other
+direction, and the point at which the only thing standing between this backend
+and the production schema is the `migrate` guard.
 
 ## Day-to-day
 

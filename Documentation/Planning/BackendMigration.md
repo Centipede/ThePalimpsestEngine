@@ -1,6 +1,9 @@
 # Backend Migration — bringing the server into this repository
 
-**Status: plan approved, not yet implemented. December 2026.**
+**Status: in progress. December 2026.** The stack, the library app (`vault`) and the study app
+(`study`) are built and tested; phase B has been through its read-only pass and write access is the
+step in hand. Phases A and C, the frontend URL sweep and the deletion of `vault/compat.py` are
+still ahead. The build sequence in section 10 says where the line is.
 
 This document is the working brief for migrating the Palimpsest backend into this repository.
 It supersedes the "Backend Lock" constraint, which assumed the backend would stay external
@@ -132,8 +135,17 @@ Two expected, temporary consequences of the read-only role — neither is a bug:
 - `updateBook()` PATCH (`src/stores/library.ts:182`) returns 500. That it fails *confirms* the role
   is read-only.
 
-When confidence is there, grant write on the five `testbooks_*` tables and `django_session`. **Do
-not grant DDL.**
+When confidence is there, grant write. Not a hand-written table list — it is 26 library tables
+and 8 study ones now, and such a list goes stale the first time a model arrives — so grant on
+`ALL TABLES IN SCHEMA public` plus a matching `ALTER DEFAULT PRIVILEGES`. Three things have to be
+true together and `Apps/Palimpsest/README.md` has the SQL: the grant, a matching grant on **all
+sequences**, and `ALTER ROLE ... RESET default_transaction_read_only`. Miss the sequences and
+every read and every `UPDATE` still works while the first `INSERT` answers 500 about a sequence
+privilege; leave the read-only transaction setting on and every write fails with a message about
+the transaction rather than the privilege, which reads as "the grant did not work".
+
+**Do not grant DDL.** No `CREATE`, no `ALTER`, no ownership. This role writes rows into tables the
+old Django owns and defines, and that asymmetry is the safety model of the whole phase.
 
 ### Phase B also requires freezing the old side
 
@@ -318,20 +330,30 @@ relation and the frontend already prefers it.
 
 `server/vault/compat.py` holds, and is the **only** place that holds:
 
-- `study_references()` — the three study-reference keys on `Book` and on every section: `null` when
-  not requested and `[]` when requested, which is the old contract for an authenticated reader with
-  none. True here: there are none.
 - `ConstantListField`, now used for **`articles` on `FoundIdentity`** — `FindingArticle` is deferred
   by decision, not missing by accident, and the frontend types it `any[]` but never reads it.
 - a note on **`SearchBlock.of_qa`**, which is not a stub but a *silently incomplete answer*: the
   column exists in production and this model does not carry it, so search blocks derived from a
-  reader's own questions are invisible to corpus search.
+  reader's own questions are invisible to corpus search. `QuestionAnswer` now exists in `study`
+  and that is **not** a reason to add the column back — decided December 2026. The dependency
+  arrow points one way, `study` to `vault`, and a foreign key from a library table into a reader's
+  table is what entangled the two apps in the first place. Reaching that material again wants the
+  study side *asking* the library for the blocks it owns, not a column pointing back over the
+  boundary.
 - `NotMigratedView`, the `501` catch-all, and `NotMigratedReasonView`, which carries a reason for the
-  six staff buttons that need a model or the worker.
+  twelve buttons that need a model or the worker — six on the library side, six on the study side.
+  **A catch-all switches `APPEND_SLASH` off for its whole prefix**, because Django appends the slash
+  by noticing that a path did not resolve, and a catch-all makes everything resolve. That cost one
+  screen: `stores/annotations.ts` asks for `annotation/purpose` without the slash — the app's only
+  unslashed call — and got a 501 whose message said nothing about the cause. `NotMigratedView` now
+  answers the redirect itself, for both prefixes, and refuses an unsafe method with a reason naming
+  the slash rather than issuing a 301 that would silently drop the body.
 - a module docstring listing exactly what each stub stands in for and what will replace it.
 
 **Gone from it, because the real thing arrived:** the constant `facet_applications_cascaded` (now the
-real cascade in `serializers/library.py`) and `FacetQueryStubView` (now the real viewset).
+real cascade in `serializers/library.py`), `FacetQueryStubView` (now the real viewset), and
+`study_references()` (now `vault/studyrefs.py`, reporting the reader's real notes, conversations and
+questions).
 
 **Deleting that one file is the end of the migration.** The file *is* the TODO list — far better than
 TODO comments scattered across the serializers and views, which outlive their truth.
@@ -454,7 +476,16 @@ Apps/Palimpsest/
 │   │   ├── migrations/          0001_initial, 0002_structure_and_findings
 │   │   ├── management/commands/ vault_schema_check, make_dummy_library
 │   │   └── tests/               factories.py + one module per subject
-│   └── study/                   apps.py, models.py, urls.py (empty urlpatterns)
+│   └── study/
+│       ├── models/              notes annotations conversations questions
+│       │                        + references.py, the shared soft coordinate
+│       ├── admin/               one module per subject, same split as models
+│       ├── serializers/         notes questions conversations annotations
+│       │                        + references.py, the one nested-write mixin
+│       ├── views/               one module per subject
+│       ├── urls.py              every route, in one place
+│       ├── migrations/          0001_initial
+│       └── tests/               factories.py + one module per subject
 ├── web/
 │   └── index.html               committed SPA shell — outside static/ by necessity
 ├── static/                      gitignored, Vite output (already in .gitignore)
@@ -813,6 +844,8 @@ before any backend exists.
 | **9** | Payload parity against the diff harness below | diff empty modulo the documented exclusions, **and the `machine_name` ordering list byte-identical** |
 | **10** | Flip, live (phase A) | the §11 checklist end to end, including the revert |
 | **11** | **Phase B**: read-only role against production | §11 phase-B checklist |
+| **12** | The `study` app: 8 models, the serializers, the viewsets, the one nested route, the six 501s, and retiring `study_references()` | `manage.py test study` green; the table of contents reports real notes at **19 queries** and still 19 on a bigger book; `vault_schema_check` names the seven absent tables and nothing else. See §13 |
+| **13** | **Phase B, write**: grant write and sequences, release `default_transaction_read_only` | §11 phase-B-write checklist |
 
 Phase 5's `\dt` check is now `manage.py vault_schema_check`, which does the same comparison for
 every table at once and works in shared mode too — see §12.
@@ -972,8 +1005,38 @@ vector column round-tripping. Do the volume drop anyway, for the entrypoint:
       `localStorage` this time — the token working is the test.
 - [ ] The old server on 19197 is unaffected throughout.
 - [ ] `updateBook()` PATCH returns 500 — expected; it confirms the role really is read-only.
-- [ ] Only then grant write on the five `testbooks_*` tables and `django_session`, and re-test the
-      PATCH and admin login.
+- [ ] With the study app in place, a note list reads back the owner's real notes, and creating one
+      returns 500 — the same confirmation from the other side of the API.
+
+### Phase B — granting write
+
+The SQL is in `Apps/Palimpsest/README.md`. These are the things to check after running it, in the
+order that distinguishes the three ways it goes wrong.
+
+- [ ] `SHOW default_transaction_read_only` as that role is `off`. Until it is, every write fails
+      with a message about the transaction and nothing about privileges, which reads as a failed
+      grant and sends you back to the `GRANT` statements.
+- [ ] `PATCH /api/vault/book/<mn>/` returns 200. That is `UPDATE` only, and it passes **without**
+      any sequence grant — so it is not sufficient on its own.
+- [ ] `POST /api/study/study-notes/` with `{"title": "..."}` returns 201. This is the one that
+      needs the sequences, because an `INSERT` is the only statement that touches one. A 500
+      naming `permission denied for sequence teststudy_studynote_id_seq` means step 3 of the SQL
+      was skipped.
+- [ ] The note comes back from `GET /api/study/study-notes/` **owned by the account that made it**,
+      and a second account does not see it. In shared mode that is the production `auth_user` table
+      doing the scoping, which is the thing worth proving once.
+- [ ] `PATCH` the note's title, then confirm its references are untouched. The nested-reference
+      contract (absent means leave alone, `[]` means delete) is tested in `study/tests`, but this
+      is the first time it runs against rows somebody cares about.
+- [ ] Delete the note, and confirm its references went with it and the book did not.
+- [ ] Django admin login works at `/django-admin/` — it writes `django_session`, so this is the
+      second thing the grant unblocks.
+- [ ] `manage.py migrate` **still refuses**, and so does `--fake`. Granting write changes nothing
+      about DDL, and this is the one guard now standing between this backend and the schema.
+- [ ] `manage.py vault_schema_check` still reports no disagreement, and its "tables no model names"
+      list still holds exactly the seven study tables of §13 and nothing new.
+- [ ] The old server on 19197 is unaffected throughout, and its own study screens still work on the
+      same rows.
 
 ---
 
@@ -1064,3 +1127,107 @@ vector column round-tripping. Do the volume drop anyway, for the entrypoint:
     hand-written may ever live there — hence `web/`.
 16. **The old backend's filesystem path and hostname must never be written into this repository** —
     not in a comment, a doc, or a commit message. Use `<old-host>` placeholders; `.env` is gitignored.
+17. **The sequence grant, which is the write phase's one quiet failure.** Every `SELECT` and every
+    `UPDATE` works without it; only an `INSERT` touches a sequence. So a half-granted role passes the
+    whole read checklist, passes `PATCH /book/<mn>/`, and then answers 500 on the first note anybody
+    writes, with a message about a sequence that looks nothing like a privilege problem with a table.
+    `default_transaction_read_only` is the same class of mistake one layer up: it outranks every
+    grant and fails with a message about the transaction. Test an `INSERT` specifically — see the
+    phase-B-write checklist in §11.
+18. **A `Prefetch` object handed to two querysets.** `vault/studyrefs.py` builds the same three
+    prefetches for the book and for its sections, and builds them **twice** rather than once and
+    shared, because Django rewrites a `Prefetch` in place while resolving it. Sharing one appears to
+    work on a small fixture and goes wrong where it is hard to see. The builder is a function for
+    exactly this reason; call it again rather than reusing its result.
+
+---
+
+## 13. The study app
+
+Landed December 2026, after phase B's read-only pass. It is the last of the old server's API that
+the Vue app needs: `study/urls.py` had been a 501 catch-all, so every `/teststudy/api/v1/...` path
+the app sent answered 501, and that surface is almost entirely writes — which is why it waited for
+write access.
+
+### What was carried, and the scope rule that decided it
+
+**Only endpoints the Vue app actually calls.** The rest of the old server's API — pen annotations, a
+note's saved search hits, and on the library side `book/<mn>/page/<name>/`, `search/`, `search-ai/`,
+the three sentence endpoints and the Wikipedia and Wiktionary lookups — belonged to a C++/Qt iPad
+client whose future is open. Checked against the Vue source, that rule turned out to cost `vault`
+nothing: those nine library endpoints have **zero call sites** in the app.
+
+Eight models: `StudyNote`, `StudyNoteRef`, `AnnotationPurpose`, `Conversation`, `ConversationTurn`,
+`ConversationRef`, `QuestionAnswer`, `QuestionAnswerRef`. Every one has an endpoint behind it;
+nothing was carried on spec.
+
+**Seven of the old app's fifteen are deliberately absent**, and `study/models/__init__.py` gives the
+reason for each. In summary: `PenAnnotation` anchored a highlight to a range of hOCR word ids, which
+do not survive a re-OCR, so the anchor is unmaintainable by construction and the replacement will
+key on the quoted text (`vault/tools/curation.py` already locates a fragment allowing for small
+edits); `NoteSearchHitSimple` is unlikely to survive in that shape; the two quiz models and the
+three `BackgroundQuery*` models need a language model or the worker and had no API even on the old
+server.
+
+**Nothing was thrown away.** In shared mode this backend issues no DDL at all, so those seven tables
+keep every row — they are simply not described from here. When the modern anchoring arrives, and
+when the agents and quizzes are revisited, those tables are the source material to adapt. A
+by-product worth keeping: `vault_schema_check` now reports **tables in the database that no model
+names**, with the prefixes derived from the models' own `db_table` values, so the decision is
+re-stated by a command on every run instead of living only in a docstring.
+
+### Three things that are design, not transcription
+
+- **The soft coordinate is the durable half.** Every reference into the library is nullable and
+  `SET_NULL`: deleting a book empties the foreign keys and leaves `in_book_mn` / `in_section_pf` /
+  `in_block_pi` intact, which is what a reconciler re-resolves from. Asserted in
+  `study/tests/test_models.py`, because turning one of them into a `CASCADE` is a one-word edit that
+  no payload diff would catch. See `FutureArchitectureDossier.md` section 0.
+- **`references` absent and `references: []` mean different things.** Absent means "do not touch
+  them", which is what a PATCH of a title sends; `[]` means "there are none now", and deletes them.
+  Reading a missing key as an empty list would drop a reader's references every time they renamed a
+  note. The reconciliation — update what came back with an id, create what came back without, delete
+  what did not come back — is one mixin in `study/serializers/references.py` rather than the old
+  server's three identical copies.
+- **`owned_by` is read-only on all three owned resources.** The old server's `'__all__'` serializers
+  let a client hand its own note to another account. The key is still served, so the payload is
+  unchanged; only the write is gone.
+
+### The six 501s
+
+`ask/corpus/`, `converse/corpus/`, `conversation/<id>/turns/`, `conversation/<pk>/condense_context/`,
+and the two `conversation-turn/<pk>/summarize_*` actions. Each carries its own reason, in the manner
+of the library's six: a reader who presses "condense" learns that condensing needs a model, not that
+the endpoint is missing.
+
+### One frontend defect found on the way, and fixed
+
+`src/components/studynotes/SectionNoteView.vue` filtered the note list with `in_book_mc=` — a typo
+for `in_book_mn`. DRF ignores an unknown query parameter, so the filter had never applied and that
+view listed every note the reader owns rather than the ones on the book in front of them. The old
+server behaved the same way, so it was not a regression; the backend implements `in_book_mn` and
+`in_section_pf`, as the old one did, and nothing was bent to accommodate the typo.
+
+Fixed on the frontend rather than worked around here, and the query string is now built with
+`URLSearchParams` — `machine_name` was being interpolated raw while `path_full` was encoded, which
+is the same bug waiting for the first awkward name.
+
+That fix leans on a property the server has to keep, so it is now asserted:
+**both halves of the coordinate must match on the same reference.** One `filter(book, section)` call
+spans a single reference row; `filter(book).filter(section)` would let each lookup find its own row
+and report a note as belonging to a section it says nothing about. The two read identically until a
+note has two references, so `test_both_halves_have_to_match_on_the_same_reference` builds exactly
+that note — right book with the wrong chapter, right chapter in the wrong book — and was confirmed
+to fail against the chained version.
+
+### What it retired
+
+`study_references()` in `vault/compat.py`, which answered the three keys on `Book` and on every
+section with `null` or `[]`. They now report real material, through `vault/studyrefs.py` — the only
+place `vault` reaches into `study`, and it does so with function-local imports so the module-level
+dependency arrow still points one way.
+
+The cost is bounded and asserted: the full table of contents with the three study flags is **19
+queries**, 13 for the tree plus three prefetches for the book and three for the sections, and the
+test asserts 19 again on a book with three times the chapters. Serializing those keys without the
+view's prefetches is one query per section per kind, and a two-chapter fixture would not show it.
