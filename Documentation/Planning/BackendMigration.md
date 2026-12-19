@@ -775,6 +775,28 @@ column before the extension exists.
 - **No committed secrets.** The old `testbooks/api/constants.py` holds live-looking OpenAI and
   Anthropic API keys. Not copied here — **and they should be rotated.**
 
+  Where they go instead, settled December 2026: `docker/env/django.secrets.env`, one layer of the
+  stack each service reads — base, then `$PALIMPSEST_ENV`, then secrets, then local, later winning
+  and **only the base required**. The layering is in `docker-compose.yml` with `required: false`,
+  so an absent layer is not an error and a fresh checkout runs with no keys at all. The split is by
+  lifetime and audience rather than by subject: the base file is the one that gets copied, read and
+  pasted into an issue, which is exactly how a key in it eventually leaves the building.
+
+  `server/service/providers.py` is the **only** thing that reads a key. Everything else asks
+  `providers.has('anthropic')`, so a key cannot be logged or serialized by accident, and moving a
+  provider to a secrets manager later is one module. Absent is a normal answer and nothing falls
+  back. A key of whitespace counts as absent — asserted, because "configured, with a blank
+  credential" is the worst answer the module could give, and `ANTHROPIC_API_KEY=` is what the
+  example file ships with.
+
+  `manage.py env_report` answers "did my key arrive?" from inside the container, where the merged
+  result is the only thing that exists. It prints the last four characters and never the key.
+
+  The `web` service deliberately has no `env_file`: nginx renders its configuration through
+  `envsubst`, so its environment is a candidate for appearing in a served file, and
+  `NGINX_ENVSUBST_FILTER` is the only thing stopping that. A secrets layer there would put a key one
+  typo in a filter regex away from being public.
+
 ---
 
 ## 9. Filling the database — and why there is no seeder

@@ -163,6 +163,28 @@ CORS_ALLOWED_ORIGINS = env.comma_list(
 )
 CORS_ALLOW_CREDENTIALS = True
 
+# --- model providers --------------------------------------------------------
+#
+# Read here so that `docker/env/django.secrets.env` -- the layer compose adds
+# only if it exists -- has somewhere to arrive, and so that nothing else in the
+# codebase reads os.environ for a key. Absent is the normal state of this
+# repository and a real answer: the endpoints that need a model refuse with 501
+# and say so. Nothing falls back, and no default is a working key.
+#
+# These are read but not yet used. ConverseCorpusView and AskCorpusView are the
+# first consumers; until they exist, service/providers.py is what reports
+# whether a key arrived.
+
+PALIMPSEST_PROVIDER_KEYS = {
+    "anthropic": env.text("ANTHROPIC_API_KEY", default="").strip(),
+    "openai": env.text("OPENAI_API_KEY", default="").strip(),
+}
+
+#: Which environment layer compose selected, for the env report. Compose picks
+#: the file; the container only learns the name if we pass it, so this is set in
+#: docker/env/django.env rather than inferred.
+PALIMPSEST_ENV = env.text("PALIMPSEST_ENV", default="development")
+
 # --- static and media -------------------------------------------------------
 #
 # NOT /static/: the Vue build is served at / by nginx, and Apps/Palimpsest/static

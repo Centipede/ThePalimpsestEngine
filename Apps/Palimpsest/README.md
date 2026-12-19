@@ -51,6 +51,52 @@ Then edit the two files in `docker/env/`:
   python3 -c "import secrets; print(secrets.token_urlsafe(50))"
   ```
 
+### The environment is layered
+
+Each service reads up to four files, lowest precedence first. **Only the base is
+required** — the rest are added if they exist and ignored if they do not, so a
+fresh checkout runs with the two files above and nothing more.
+
+| Layer | File | Holds |
+|---|---|---|
+| base | `docker/env/<family>.env` | what the service is. Committed as `.example` |
+| environment | `docker/env/<family>.$PALIMPSEST_ENV.env` | what differs between here and a deployment |
+| secrets | `docker/env/<family>.secrets.env` | API keys. Never committed, never pasted anywhere |
+| local | `docker/env/<family>.local.env` | one machine, one developer, the last word |
+
+`<family>` is `postgres` or `django`; the `api` service reads both, django
+second. `PALIMPSEST_ENV` comes from the root `.env` and defaults to
+`development`, so switching to a production layer is one variable rather than an
+edit.
+
+The split is by **lifetime and audience**, not by subject. The base file is the
+one that gets copied, read, pasted into an issue and diffed against its example
+— so a key in it is a key that leaks eventually. Keeping them apart means the
+file you may show anyone is a different file from the one you may not.
+
+Model provider keys go in `docker/env/django.secrets.env`:
+
+```sh
+cp docker/env/django.secrets.env.example docker/env/django.secrets.env
+```
+
+Leaving it out is the normal state of this repository. With no key, every
+endpoint that needs a model answers `501` with a reason — see
+`server/service/providers.py`, which is the only thing in the codebase that
+reads a key, so nothing else can log or serialize one by accident.
+
+When a value is not what you expect, ask the container rather than re-reading
+four files. It never prints a key, only the last four characters:
+
+```sh
+docker compose exec api python manage.py env_report
+```
+
+The `web` service has no `env_file` on purpose: nginx renders its configuration
+through `envsubst`, so anything in that service's environment is a candidate for
+appearing in a served file, and `NGINX_ENVSUBST_FILTER` is the only thing
+stopping it.
+
 Build the frontend at least once, so nginx has something to serve:
 
 ```sh
