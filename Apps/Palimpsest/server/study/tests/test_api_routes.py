@@ -5,6 +5,12 @@ Six study endpoints need a language model. Each answers 501 with a reason, and
 these tests assert the reason is there -- because a button that says "needs a
 model" has been answered, while one that says "not migrated" has not, and the
 difference is the whole user experience of a feature that is absent.
+
+**Two of the six are real views now** -- asking the corpus and starting a
+conversation with it -- and they are still tested here, because a test suite
+runs with no provider key and that is exactly the state these tests describe.
+What they assert of those two is the no-key answer; what the views do with a key
+is in test_api_corpus.py, with the provider stubbed.
 """
 
 from django.contrib.auth import get_user_model

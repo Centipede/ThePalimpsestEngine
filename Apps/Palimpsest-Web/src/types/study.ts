@@ -96,6 +96,8 @@ export interface AskCorpusRequest {
   question: string;
   system_prompt: string;
   num_results?: number;
+  /** Which language model answers. The backend falls back to its own default. */
+  model?: string;
   graph: OperatorNode;
 }
 
@@ -120,6 +122,8 @@ export interface ConverseCorpusRequest {
   question: string;
   system_prompt?: string;
   num_results?: number;
+  /** Which language model answers. The backend falls back to its own default. */
+  model?: string;
 }
 
 export interface ConverseCorpusResponse {

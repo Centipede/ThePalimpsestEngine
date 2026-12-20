@@ -755,6 +755,13 @@ and it is where "updated, but not at any cost" actually lands.
 `requirements.in` stays deliberately short: Django, DRF, django-ltree-2, psycopg[binary], gunicorn,
 pip-tools. **Nothing else** — no celery, no OCR, no LLM SDKs, no `python-dotenv`.
 
+**Amended, December 2026: `openai` and `markdown` are in.** The two corpus study endpoints ask a
+language model, which is the one thing that cannot be done without an SDK; `markdown` renders the
+answer server-side, because a stored conversation re-read later should not depend on the frontend's
+renderer of the day. Both are reached from `study/tools/answering.py` and nowhere else, and the
+`vault/tools/` boundary grep is unaffected. Still no celery, no OCR, no worker, and no second
+provider SDK.
+
 ### pgvector stays dormant, but provably present
 
 Enable the extension with stock Django —
@@ -1221,6 +1228,20 @@ re-stated by a command on every run instead of living only in a docstring.
 and the two `conversation-turn/<pk>/summarize_*` actions. Each carries its own reason, in the manner
 of the library's six: a reader who presses "condense" learns that condensing needs a model, not that
 the endpoint is missing.
+
+**Two of them are now implemented (December 2026): `ask/corpus/` and `converse/corpus/`.** They are
+real views in `study/views/corpus.py`, and they are the first thing in this backend to call a model
+provider — through `study/tools/answering.py`, which is the only module that names one. With no key
+configured they answer the same 501, with the same sentence, so a fresh checkout behaves exactly as
+it did; the check comes before the body is validated, because with no key nothing can be answered
+whatever the request said.
+
+They are also where the graph methodology lands: the request body is an operator graph, the engine
+completes it where the dialog left the steps out, and the result is materialised into stamped
+snippets before a model sees it. See `Documentation/Planning/GraphMethodology.md`, sections 5 and 7.
+
+**Four remain**, and all four need the same provider module and no graph work: adding a turn,
+condensing a context, and the two caption writers.
 
 ### One frontend defect found on the way, and fixed
 

@@ -18,10 +18,12 @@ class Conversation(models.Model):
     """
     One conversation, owned by one reader.
 
-    Everything a language model would need is here and nothing calls one: the
-    endpoints that start a conversation or add a turn answer 501, because this
-    backend has no model access. The rows the old server wrote are fully
-    readable and editable, which is what the reading screens need.
+    **Starting one calls a language model now** -- `study/views/corpus.py` writes
+    this row, its first turn and its references from a graph the reading UI
+    composed. Adding a *further* turn still answers 501: the conversation and
+    every turn in it are fully readable and editable, and continuing it is the
+    next piece of work. With no provider key configured, starting one answers
+    501 as well.
     """
 
     class Goal(models.TextChoices):

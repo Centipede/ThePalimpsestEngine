@@ -20,7 +20,10 @@ Two ordering rules, both the same as vault/urls.py:
     itself rather than an HTML 404 that looks like a routing bug.
 
 The 501s are not placeholders to forget. Every one is a button in the reading
-UI, and the reason string is the whole experience of pressing it.
+UI, and the reason string is the whole experience of pressing it. Two of the six
+have since become real views -- asking the corpus and starting a conversation
+with it -- and they answer the same 501, with the same sentence, when no provider
+key is configured.
 """
 
 from django.urls import include, path
@@ -81,16 +84,17 @@ nested = [
 
 # --- the routes that need a language model ----------------------------------
 #
-# Every one of these ends in a call to a model provider on the old server. This
-# backend has no provider access and no worker, so each says so in its own words:
-# a reader who presses "condense" learns that condensing needs a model, not that
+# Every one of these ends in a call to a model provider on the old server, and
+# none of them is implemented here yet, so each says so in its own words: a
+# reader who presses "condense" learns that condensing needs a model, not that
 # the endpoint is missing.
+#
+# **"This backend has no provider access" stopped being true above.** Asking and
+# conversing now call a model when a key is configured, and these four are the
+# ones that still have no implementation rather than no provider -- which is why
+# their reasons say "not part of this backend yet" and not "there is no key".
+# They are the obvious next piece of work.
 
-NEEDS_MODEL_TO_ANSWER = (
-    "Asking the corpus a question needs a language model, which is not part of "
-    "this backend yet. The corpus search itself works and will return the "
-    "passages; it is the answering that cannot be done here."
-)
 NEEDS_MODEL_FOR_TURN = (
     "Adding a turn needs a language model to answer it, and this backend has "
     "none. The conversation and every turn already in it are fully readable and "
@@ -106,18 +110,22 @@ NEEDS_MODEL_TO_SUMMARIZE = (
     "part of this backend yet. Both fields can still be typed by hand and saved."
 )
 
+# --- the corpus study dialog's two buttons ----------------------------------
+#
+# Ask once, or start a conversation. Both take an operator graph the dialog
+# composed and both answer from the library; they are the only routes in this
+# backend that call a language model, and with no provider key configured they
+# answer the same 501, with the same sentence, that they answered when they were
+# in the list below. See study/views/corpus.py.
+
+corpus = [
+    path("ask/corpus/", views.AskCorpusView.as_view(), name="ask-corpus"),
+    path(
+        "converse/corpus/", views.ConverseCorpusView.as_view(), name="converse-corpus"
+    ),
+]
+
 not_migrated = [
-    # The corpus study dialog's two buttons: ask once, or start a conversation.
-    path(
-        "ask/corpus/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL_TO_ANSWER),
-        name="ask-corpus",
-    ),
-    path(
-        "converse/corpus/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL_TO_ANSWER),
-        name="converse-corpus",
-    ),
     # Continuing a conversation.
     path(
         "conversation/<int:conversation_id>/turns/",
@@ -144,6 +152,7 @@ not_migrated = [
 
 urlpatterns = [
     # Before the router, so a specific path is never shadowed by a general one.
+    *corpus,
     *not_migrated,
     *nested,
     path("", include(router.urls)),

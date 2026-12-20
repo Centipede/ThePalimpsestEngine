@@ -172,8 +172,11 @@ The implementation lives in `Apps/Palimpsest/server/vault/tools/corpus/`:
 
 - `types.py` — the vocabulary as pydantic models. `OperatorNodeAdapter.validate_python` is the
   only door in; a corpus arriving as JSON is validated before anything touches the database.
-- `operators.py` — evaluation. One function per `op_kind`, dispatched through `HANDLERS`.
+- `operators.py` — evaluation. One function per `op_kind`, dispatched through `HANDLERS`, plus
+  `complete_for_searchblocks`, which is the engine saying the steps a graph left out.
 - `search.py` — the search-specific evaluation (Postgres full-text).
+- `materialise.py` — search blocks as stamped snippets, for the two study endpoints that hand
+  material to a language model. **Not an operator**, and deliberately not: see section 5.
 
 New general operator logic belongs in `operators.py`, new retrieval-oriented search evaluation in
 `search.py`. The frontend's half of the vocabulary is `Apps/Palimpsest-Web/src/types/corpusquery.ts`,
@@ -209,18 +212,32 @@ The distance between section 3 and section 4, stated plainly so neither is mista
   reference one node's output from two places, and no shared evaluation of a common subgraph.
   Fan-out in the sense of 3.6 — distributing a package into type-specific branches — does not
   exist.
-- **Nothing is materialised.** There are no snippets, no stamping, no encode or decode operators,
-  and so no provenance to reconstruct. Everything on a wire today is ids or querysets.
+- **Materialisation exists as a function, not as a data kind.** `materialise.py` turns search
+  blocks into stamped snippets — book, author, pages, section path, section title, then the text,
+  carrying the row id — and `study/views/corpus.py` calls it on its way to a language model. That
+  is sections 3.4 and 3.5 at their smallest: one kind of object, one encoder, enough provenance to
+  rebuild the hit list and link the books an answer drew on.
+
+  **What it is not** is the design those sections describe. There is no third `DataKind`, no
+  encode or decode operator, and nothing on a wire but ids and querysets. The real version is
+  stamped bags of composed JSON that later operators hand to a model, so that
+  `querysets -> encode -> model -> decode -> querysets` lets a model *choose* a chapter rather than
+  only read one — and that is **a data kind in its own right**. `conversion` and `representation`
+  must not grow to cover it; a bag of composed JSON is not another spelling of the same rows. The
+  third name is left unclaimed until the real one needs it, and this module is meant to be
+  replaced by it rather than extended into it.
 - **Nothing checks types between operators.** Operators declare `input_types` and `output_type`,
   but evaluation does not verify that what arrived matches what was declared; a mismatch surfaces
   as a `ValueError` from inside an operator, or not at all.
 - **Evaluation order is the structural order.** There is no scheduler deciding a valid order from
   dependencies, because a tree has only one.
-- **The engine does not complete a graph.** See section 7.
+- **The engine does complete a graph, in one direction.** It appends the steps that reach search
+  blocks where a graph omits them, and conversion inserts a representation step for itself. See
+  section 7; this is the one item on this list that has been resolved rather than recorded.
 
-None of this is a defect to fix in a hurry. It is the honest shape of a system that currently
-serves one screen — corpus search — and the list is here so that the next step is chosen
-deliberately rather than discovered.
+None of this is a defect to fix in a hurry. It is the honest shape of a system that now serves
+three screens — corpus search, and the two that ask the corpus a question — and the list is here so
+that the next step is chosen deliberately rather than discovered.
 
 ---
 
@@ -229,10 +246,18 @@ deliberately rather than discovered.
 `vault/tools/corpus/types.py` and `Palimpsest-Web/src/types/corpusquery.ts` are two statements of
 the same vocabulary. **A kind added, removed or renamed in one is a change in both.**
 
-They have already drifted. As of this writing the frontend declares an `ObjectKind` of `topic`
-that the backend does not know, and is missing `segment`, `section_inforecord`,
-`segment_inforecord`, `content_inforecord`, `conversation_turn` and `article`. A corpus naming any
-of those is valid on one side of the wire and not the other.
+They drifted, and the drift is corrected as of December 2026: the frontend now declares every
+object kind the backend knows. **One difference is left standing on purpose.** The frontend has a
+`topic` kind, a `PickedTopic` and a `topic_ids` list that the backend rejects — nothing in the Vue
+app uses them, and whether topics become a pickable kind is an open decision, so they are marked
+frontend-only where they sit rather than removed quietly while the question is open.
+
+`QuerysetsData` on the frontend is **not** a mistake either, though a queryset cannot cross a wire.
+A graph travelling back to the UI is there to be drawn as boxes and lines, and a queryset wire is
+part of that picture; what the interface describes is therefore presence and a count, not rows. It
+has to keep the distinction section 4 makes — absent means *no scope of this kind*, present and
+empty means *a scope, and it is empty* — because an operator view that draws those the same way
+hides the thing a reader most needs to see.
 
 The test project is frozen. It is a reference to migrate from, not a third copy to keep in step,
 and it should not be edited to match anything here.
@@ -245,7 +270,10 @@ and it should not be edited to match anything here.
 raises `NotMigrated`, and the view answers 501 with the reason. An empty result is a claim about
 the library — "the corpus contains no match" — and making that claim when the truth is "this
 backend cannot run that operator" is a lie the reader has no way to detect. The two unmigrated
-search kinds work this way, and anything migrated later should too.
+search kinds work this way, and anything migrated later should too. The two study endpoints extend
+it one step: with no provider key configured they answer 501 saying a language model is needed, and
+they never compose an answer from no material, which would read as "the library has nothing to say
+about this".
 
 **A missing scope is not the whole library.** The search endpoint answers `{"hits": []}` for an
 absent corpus on purpose: searching everything because the reader selected nothing is the one
@@ -253,15 +281,37 @@ answer they did not ask for.
 
 **The engine may complete a graph.** Where a graph omits a required intermediate step, the system
 is allowed to insert it — conversion and representation are the two that qualify — rather than
-rejecting the graph. This is *intended* and currently inconsistent: `merge_querysets` inserts a
-representation step silently, while `eval_conversion` refuses and tells the caller to add one.
-Picking one behaviour is a known piece of outstanding work.
+rejecting the graph. **The inconsistency this paragraph used to record is settled: the engine
+completes, and never refuses for incompleteness.** `merge_querysets` inserted a representation step
+silently while `eval_conversion` refused and told the caller to add one; `eval_conversion` now
+inserts it too.
 
-**Internal code may build small graphs.** An endpoint assembling a graph from request parameters
-and handing it to the evaluator is the intended direction, and `vault/views/search.py` is the
-worked example: picking, conversion, representation, search, as four steps of a sequence. Where
-code calls an `eval_*` function directly — as `section_queryset_from` does — it is a shortcut, and
-worth a comment saying so.
+Completion also goes one step further, for the screen that needs it. `complete_for_searchblocks`
+appends conversion → conversion(searchblock) → representation(querysets) to a graph that would
+otherwise produce no search blocks, which is what lets the corpus study dialog send a union of
+branches where a branch is a picking operator and nothing else. Two rules make it safe to rely on:
+it is **static**, reading `output_type` and never evaluating anything; and it completes **each
+branch of a union or an intersection separately**, because completing the fan as a whole would
+merge a search branch's blocks with a picking branch's sections and then convert the merged thing
+to sections, discarding every hit the search had found.
+
+This is migrate-fast-and-rework-later, deliberately: the frontend is in production use and is
+allowed to keep sending an underspecified graph. When it composes a complete one, this function
+becomes a no-op rather than a thing to unpick.
+
+**Internal code may build small graphs, and that is the toolbox being used as intended.** An
+endpoint assembling a graph from request parameters and handing it to the evaluator is the
+intended direction, and `vault/views/search.py` is the worked example: picking, conversion,
+representation, search, as four steps of a sequence. `study/views/corpus.py` is the second, and
+`section_queryset_from` is the smallest — a one-node graph, evaluated. **None of these is a
+shortcut to apologise for.** The operators are for code and for agents as much as for the reader's
+screen; what the screen needs is to be kept from composing a graph that cannot work, and code that
+names an operator and its parameters outright has already said what it means.
+
+What code and agents can both do is **drift from a vocabulary that keeps growing** — hard-coded
+conversion kinds and input types that were right when they were written. A cheap validity check
+over an assembled graph will earn its place for exactly that reason. It does not exist yet, and
+this is the paragraph that should be struck when it does.
 
 **Ask before routing around it.** When new corpus retrieval or search functionality is designed,
 raise the question of whether it should be a graph, and let the developer decide.
