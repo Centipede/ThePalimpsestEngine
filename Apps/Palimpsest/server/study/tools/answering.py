@@ -23,8 +23,16 @@ did, with OpenAI, and the shape of the gap is:
     it into the same 501 and the same sentence the routes answered before any of
     this existed. A fresh checkout behaves exactly as it did.
 
-When the setup story is designed, what changes is the body of one function.
+When the setup story is designed, what changes is the body of this module.
+
+**Three ways to ask, because the reading UI asks in three ways:** a question
+against material (`answer_question`), a question with the conversation so far
+behind it (`answer_dialogue`), and a rewrite that has to come back as named
+fields (`answer_fields`). Each returns plain Python -- text or a dict -- and no
+caller ever sees a provider object or a response envelope.
 """
+
+import json
 
 from service import providers
 
@@ -40,6 +48,17 @@ DEFAULT_MODEL = "gpt-5.6-luna"
 #: request that never returns, and a long answer over a whole chapter is slow
 #: enough that the SDK's own default is the wrong shape of guess.
 TIMEOUT_SECONDS = 120
+
+
+class AnswerNotUnderstood(RuntimeError):
+    """
+    The provider answered, and not in the shape that was asked for.
+
+    Only `answer_fields` raises it: a rewrite that must come back as named
+    fields can fail in a way a free-text answer cannot. The endpoints turn it
+    into 502 rather than 500 -- the request was fine, this backend is fine, and
+    an upstream gave an answer that could not be used.
+    """
 
 
 class ProviderUnavailable(RuntimeError):
@@ -58,14 +77,13 @@ def available():
     return providers.has(PROVIDER)
 
 
-def answer_question(prompt, question, model=None):
+def _client():
     """
-    Answer `question` against `prompt`, and return the text of the answer.
+    The provider client, or `ProviderUnavailable`. The only place one is built.
 
-    `prompt` is the whole of the context: the system instruction and the
-    material, already composed by the caller. `question` is the reader's own
-    words. Returning plain text, with no provider object and no response
-    envelope, is what keeps the choice of provider inside this module.
+    The SDK is imported here rather than at module scope: it is needed only when
+    a key exists, and `manage.py check` on a checkout without one should not
+    depend on the package being installed.
     """
     api_key = providers.key(PROVIDER)
     if api_key is None:
@@ -73,17 +91,102 @@ def answer_question(prompt, question, model=None):
             f"No {providers.NAMES[PROVIDER]} key is configured in this container."
         )
 
-    # Imported here rather than at module scope: the package is only needed when
-    # a key exists, and `manage.py check` on a checkout without one should not
-    # depend on it being installed.
     from openai import OpenAI
 
-    client = OpenAI(api_key=api_key, timeout=TIMEOUT_SECONDS)
-    response = client.chat.completions.create(
+    return OpenAI(api_key=api_key, timeout=TIMEOUT_SECONDS)
+
+
+def _said(response):
+    return response.choices[0].message.content or ""
+
+
+def answer_question(prompt, question, model=None):
+    """
+    Answer `question` against `prompt`, and return the text of the answer.
+
+    `prompt` is the whole of the context: the system instruction and the
+    material, already composed by the caller. `question` is the reader's own
+    words.
+    """
+    response = _client().chat.completions.create(
         model=model or DEFAULT_MODEL,
         messages=[
             {"role": "system", "content": prompt},
             {"role": "user", "content": question},
         ],
     )
-    return response.choices[0].message.content or ""
+    return _said(response)
+
+
+def answer_dialogue(prompt, exchanges, question, model=None):
+    """
+    Answer `question` with the conversation so far behind it.
+
+    `exchanges` is the turns in order, as `(question, answer)` pairs, and they
+    are replayed as the alternating messages a provider expects. **The whole
+    conversation is sent every time**, which is what the old server did and what
+    makes a reply follow from what came before; it is also why condensing the
+    context exists at all.
+
+    Returns the answer **and the messages it was composed from**, because
+    `Conversation.conversation_history` keeps exactly that. Those messages are
+    roles and content and nothing else -- a generic transcript, not a provider's
+    own object -- so storing them does not tie the row to whoever answered.
+    """
+    messages = [{"role": "system", "content": prompt}]
+    for asked, answered in exchanges:
+        messages.append({"role": "user", "content": asked})
+        messages.append({"role": "assistant", "content": answered})
+    messages.append({"role": "user", "content": question})
+
+    response = _client().chat.completions.create(
+        model=model or DEFAULT_MODEL, messages=messages
+    )
+    return _said(response), messages
+
+
+def answer_fields(prompt, instruction, fields, model=None, name="fields"):
+    """
+    Ask for a rewrite that comes back as named string fields, and return a dict.
+
+    `fields` is the keys wanted; every one is required and nothing else is
+    allowed, which is enforced by the provider rather than hoped for -- the
+    request carries a JSON schema. A reply that still cannot be read as that
+    object raises `AnswerNotUnderstood`.
+
+    `instruction` is the standing instruction (what kind of rewrite this is) and
+    `prompt` is this particular material. They arrive in that order and are sent
+    the other way round, because the standing instruction belongs in the system
+    message and the material in the reader's.
+    """
+    response = _client().chat.completions.create(
+        model=model or DEFAULT_MODEL,
+        messages=[
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": prompt},
+        ],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": name,
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {key: {"type": "string"} for key in fields},
+                    "required": list(fields),
+                },
+            },
+        },
+    )
+
+    said = _said(response)
+    try:
+        answer = json.loads(said)
+    except ValueError as exc:
+        raise AnswerNotUnderstood(f"The answer was not JSON: {said[:200]}") from exc
+    if not isinstance(answer, dict) or any(key not in answer for key in fields):
+        raise AnswerNotUnderstood(
+            f"The answer did not carry {', '.join(fields)}: {said[:200]}"
+        )
+    return {key: answer[key] for key in fields}

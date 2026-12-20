@@ -30,7 +30,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from study import views
-from vault.compat import NotMigratedReasonView, NotMigratedView
+from vault.compat import NotMigratedView
 
 router = DefaultRouter()
 router.register(
@@ -82,78 +82,42 @@ nested = [
     ),
 ]
 
-# --- the routes that need a language model ----------------------------------
+# --- the routes that call a language model -----------------------------------
 #
-# Every one of these ends in a call to a model provider on the old server, and
-# none of them is implemented here yet, so each says so in its own words: a
-# reader who presses "condense" learns that condensing needs a model, not that
-# the endpoint is missing.
+# Five of them now, and no 501 placeholders left: asking the corpus, starting a
+# conversation from it, continuing one, condensing its context, and the two
+# caption writers -- the last three as viewset actions, which is where the old
+# server had them and what the router already knows how to address.
 #
-# **"This backend has no provider access" stopped being true above.** Asking and
-# conversing now call a model when a key is configured, and these four are the
-# ones that still have no implementation rather than no provider -- which is why
-# their reasons say "not part of this backend yet" and not "there is no key".
-# They are the obvious next piece of work.
-
-NEEDS_MODEL_FOR_TURN = (
-    "Adding a turn needs a language model to answer it, and this backend has "
-    "none. The conversation and every turn already in it are fully readable and "
-    "editable."
-)
-NEEDS_MODEL_TO_CONDENSE = (
-    "Condensing the context needs a language model, which is not part of this "
-    "backend yet. The full context is still there and still used; only the dense "
-    "rewrite is unavailable."
-)
-NEEDS_MODEL_TO_SUMMARIZE = (
-    "The caption and the summary are written by a language model, which is not "
-    "part of this backend yet. Both fields can still be typed by hand and saved."
-)
-
-# --- the corpus study dialog's two buttons ----------------------------------
+# **Where the reasons went.** Each of these used to be a `NotMigratedReasonView`
+# with its sentence written here. The sentences still exist, in the views, and
+# are still what a reader gets when this container has no provider key; they
+# moved because a reason is now one branch of a real view rather than the whole
+# of a route. See study/views/conversations.py and study/views/corpus.py.
 #
-# Ask once, or start a conversation. Both take an operator graph the dialog
-# composed and both answer from the library; they are the only routes in this
-# backend that call a language model, and with no provider key configured they
-# answer the same 501, with the same sentence, that they answered when they were
-# in the list below. See study/views/corpus.py.
+# The ordering rule that mattered for those placeholders is now the router's
+# problem rather than ours: DRF registers `conversation/<pk>/condense_context/`
+# ahead of the detail route, so `condense_context` is never read as a lookup.
 
-corpus = [
+model_calling = [
+    # The corpus study dialog's two buttons: ask once, or start a conversation.
     path("ask/corpus/", views.AskCorpusView.as_view(), name="ask-corpus"),
     path(
         "converse/corpus/", views.ConverseCorpusView.as_view(), name="converse-corpus"
     ),
-]
-
-not_migrated = [
-    # Continuing a conversation.
+    # Continuing a conversation. Spelled out rather than generated, like the
+    # nested references above: it is a create under a parent, and four explicit
+    # paths across this file cost less than a nested-router dependency.
     path(
         "conversation/<int:conversation_id>/turns/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL_FOR_TURN),
+        views.ConversationTurnCreateView.as_view(),
         name="conversation-turn-create",
-    ),
-    path(
-        "conversation/<int:pk>/condense_context/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL_TO_CONDENSE),
-        name="conversation-condense-context",
-    ),
-    # The two "write me a caption for this turn" buttons.
-    path(
-        "conversation-turn/<int:pk>/summarize_user_text/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL_TO_SUMMARIZE),
-        name="conversation-turn-summarize-user",
-    ),
-    path(
-        "conversation-turn/<int:pk>/summarize_assistant_text/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL_TO_SUMMARIZE),
-        name="conversation-turn-summarize-assistant",
     ),
 ]
 
 urlpatterns = [
     # Before the router, so a specific path is never shadowed by a general one.
-    *corpus,
-    *not_migrated,
+    *model_calling,
     *nested,
     path("", include(router.urls)),
     # Last.

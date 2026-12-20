@@ -162,18 +162,24 @@ Two things to expect when you flip, neither of which is a bug:
    that it works — so you will land on `/study` apparently logged in, with every
    request 401ing. (In shared-database mode the token does work, and that is the
    point of the test.)
-2. **The buttons that start generated work answer `501`, each with a reason.**
-   Twelve of them now. On the library side, six: drafting a facet's prompts,
-   starting a gather-info or essentials-pyramid job, running gather-info on one
-   paragraph, starting an identity scan, and rebuilding a dossier. On the study
-   side, six more: asking the corpus a question, starting a conversation from
-   one, adding a turn, condensing a context, and the two "write me a caption for
-   this turn" buttons. All twelve need a language model or the background
-   worker, and neither is part of this backend. The reason string says which,
-   because someone will press the button.
+2. **The buttons that start generated work answer `501`, each with a reason --
+   unless a provider key is configured.** Twelve of them. On the library side,
+   six: drafting a facet's prompts, starting a gather-info or essentials-pyramid
+   job, running gather-info on one paragraph, starting an identity scan, and
+   rebuilding a dossier. Those six need the background worker, which is not part
+   of this backend, so they answer `501` whatever you configure.
 
-   Everything that only reads, or only moves rows, is here and works. On the
-   library side: the table of contents, the section, its findings and
+   **The six on the study side now work, given a key**: asking the corpus a
+   question, starting a conversation from one, adding a turn, condensing a
+   context, and the two "write me a caption for this turn" buttons. They need a
+   language model and nothing else -- no worker, no queue -- and with
+   `OPENAI_API_KEY` set as described above they answer for real. With no key
+   they answer the same `501`, with the same sentence, that they did before they
+   were implemented. The reason string says which of the two is missing, because
+   someone will press the button.
+
+   Everything that only reads, or only moves rows, is here and works whether or
+   not a key is configured. On the library side: the table of contents, the section, its findings and
    essentials, the facet editor, the identity work area with its proposals and
    verdicts, corpus full-text search, the Wikidata lookup, the pyramid status
    report, and `remove_records`. On the study side: notes with their references,

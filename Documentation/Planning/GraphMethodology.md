@@ -313,5 +313,12 @@ conversion kinds and input types that were right when they were written. A cheap
 over an assembled graph will earn its place for exactly that reason. It does not exist yet, and
 this is the paragraph that should be struck when it does.
 
+**A stored graph is a record, not a thing to re-run.** `QuestionAnswer.query` and
+`Conversation.query_latest` say what material an answer was given, and a turn added to a
+conversation copies the graph forward rather than evaluating it again: re-running it could answer
+from a library that has changed under the conversation, and the reader would have no way to see
+that the second answer rests on different material from the first. Re-evaluating a stored graph is
+a thing a reader asks for, not something that happens on their behalf.
+
 **Ask before routing around it.** When new corpus retrieval or search functionality is designed,
 raise the question of whether it should be a graph, and let the developer decide.

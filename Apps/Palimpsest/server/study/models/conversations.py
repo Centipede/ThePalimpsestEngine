@@ -18,12 +18,16 @@ class Conversation(models.Model):
     """
     One conversation, owned by one reader.
 
-    **Starting one calls a language model now** -- `study/views/corpus.py` writes
-    this row, its first turn and its references from a graph the reading UI
-    composed. Adding a *further* turn still answers 501: the conversation and
-    every turn in it are fully readable and editable, and continuing it is the
-    next piece of work. With no provider key configured, starting one answers
-    501 as well.
+    **A conversation is started and continued by calling a language model.**
+    `study/views/corpus.py` writes this row, its first turn and its references
+    from a graph the reading UI composed; `study/views/conversations.py` adds
+    every turn after that, replaying the whole conversation each time. With no
+    provider key configured both answer 501, and the rows stay fully readable
+    and editable either way.
+
+    `context_full` is the material the conversation was started from and is never
+    rewritten. `context_dense` is the condensed form, written on request, and the
+    one that is actually sent once it exists -- which is the point of condensing.
     """
 
     class Goal(models.TextChoices):

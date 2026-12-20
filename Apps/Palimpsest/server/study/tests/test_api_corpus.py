@@ -8,9 +8,8 @@ that what was evaluated is what gets **stored on the row**, that the material a
 model saw is traceable back to the **books it came from**, and that a backend
 with no provider key still answers the way it did before any of this existed.
 
-The provider is stubbed throughout. Nothing here talks to a network, and the one
-place that would is `study.tools.answering.answer_question`, which is patched
-with something that records what it was asked.
+The provider is stubbed throughout and the key is a setting, not the machine's:
+see study/tests/provider.py for why both matter. Nothing here talks to a network.
 """
 
 from unittest import mock
@@ -20,31 +19,15 @@ from django.urls import reverse
 from rest_framework.test import APIClient, APITestCase
 
 from study.models import Conversation, QuestionAnswer, StudyNote
+from study.tests.provider import Asked, NoProviderCalls, WITH_KEY, WITHOUT_KEY
 from vault.tests import factories as library
 
 
 ANSWERING = "study.views.corpus.answering"
 
 
-class Asked:
-    """What the stubbed provider was handed, and what it answered."""
-
-    def __init__(self, answer="The harbour is **quiet**."):
-        self.answer = answer
-        self.prompt = None
-        self.question = None
-        self.model = None
-        self.calls = 0
-
-    def __call__(self, prompt, question, model=None):
-        self.prompt = prompt
-        self.question = question
-        self.model = model
-        self.calls += 1
-        return self.answer
-
-
-class CorpusTestCase(APITestCase):
+@WITH_KEY
+class CorpusTestCase(NoProviderCalls, APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.user = get_user_model().objects.create_user(username="reader", password="x")
@@ -103,9 +86,7 @@ class CorpusTestCase(APITestCase):
             "graph": self.picking_graph(),
         }
         body.update(overrides)
-        with mock.patch(f"{ANSWERING}.answer_question", self.asked), mock.patch(
-            f"{ANSWERING}.available", return_value=True
-        ):
+        with mock.patch(f"{ANSWERING}.answer_question", self.asked.question_asked):
             return self.client.post(reverse(url_name), body, format="json")
 
 
@@ -247,6 +228,7 @@ class ConverseTests(CorpusTestCase):
         )
 
 
+@WITHOUT_KEY
 class WithoutAKeyTests(CorpusTestCase):
     """
     **A checkout with no provider key behaves exactly as it did before.**
@@ -257,8 +239,7 @@ class WithoutAKeyTests(CorpusTestCase):
     """
 
     def post(self, url_name, body=None):
-        with mock.patch(f"{ANSWERING}.available", return_value=False):
-            return self.client.post(reverse(url_name), body or {}, format="json")
+        return self.client.post(reverse(url_name), body or {}, format="json")
 
     def test_asking_says_it_needs_a_language_model(self):
         response = self.post("ask-corpus")

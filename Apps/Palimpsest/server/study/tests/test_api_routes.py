@@ -1,16 +1,16 @@
 """
 The routing itself: what answers, and what says why it cannot.
 
-Six study endpoints need a language model. Each answers 501 with a reason, and
-these tests assert the reason is there -- because a button that says "needs a
-model" has been answered, while one that says "not migrated" has not, and the
-difference is the whole user experience of a feature that is absent.
+Six study endpoints need a language model, and **all six are real views now**:
+asking the corpus, starting a conversation from it, continuing one, condensing
+its context, and the two caption writers. None is a 501 placeholder.
 
-**Two of the six are real views now** -- asking the corpus and starting a
-conversation with it -- and they are still tested here, because a test suite
-runs with no provider key and that is exactly the state these tests describe.
-What they assert of those two is the no-key answer; what the views do with a key
-is in test_api_corpus.py, with the provider stubbed.
+They are still tested here, because a test suite runs with no provider key and
+that is exactly the state these tests describe: each answers 501 with its own
+reason, because a button that says "needs a model" has been answered while one
+that says "not migrated" has not, and the difference is the whole user experience
+of a feature that is absent. What the views do *with* a key is in
+test_api_corpus.py and test_api_conversations.py, with the provider stubbed.
 """
 
 from django.contrib.auth import get_user_model
@@ -18,9 +18,10 @@ from django.urls import reverse
 from rest_framework.test import APIClient, APITestCase
 
 from study.tests import factories
+from study.tests.provider import NoProviderCalls, WITHOUT_KEY
 
 
-class RoutesTestCase(APITestCase):
+class RoutesTestCase(NoProviderCalls, APITestCase):
     @classmethod
     def setUpTestData(cls):
         cls.user = get_user_model().objects.create_user(username="reader", password="x")
@@ -30,7 +31,14 @@ class RoutesTestCase(APITestCase):
         self.client.force_authenticate(user=self.user)
 
 
+@WITHOUT_KEY
 class NotMigratedTests(RoutesTestCase):
+    """
+    **The no-key state, set here rather than inherited from the machine.** Each
+    of these endpoints is a working view; what is asserted is the one branch of
+    it that runs when this container was given no provider key.
+    """
+
     def assert_needs_a_model(self, response):
         self.assertEqual(response.status_code, 501)
         payload = response.json()
@@ -75,8 +83,8 @@ class NotMigratedTests(RoutesTestCase):
     def test_both_summarizers_say_what_they_need(self):
         turn = factories.make_turn(factories.make_conversation(self.user))
         for name in (
-            "conversation-turn-summarize-user",
-            "conversation-turn-summarize-assistant",
+            "conversationturn-summarize-user-text",
+            "conversationturn-summarize-assistant-text",
         ):
             with self.subTest(route=name):
                 self.assert_needs_a_model(
@@ -85,10 +93,12 @@ class NotMigratedTests(RoutesTestCase):
                     )
                 )
 
-    def test_a_turns_route_does_not_shadow_the_conversation_detail(self):
+    def test_an_action_route_does_not_shadow_the_conversation_detail(self):
         """
-        The ordering rule in study/urls.py: the 501 routes come first, and must
-        not swallow the real detail route behind them.
+        The ordering rule in study/urls.py. It used to be ours to keep, with the
+        501 routes written before the router; `condense_context` is a viewset
+        action now and the router orders it, so this asserts the router does
+        what the hand-written list did.
         """
         conversation = factories.make_conversation(self.user)
         response = self.client.get(

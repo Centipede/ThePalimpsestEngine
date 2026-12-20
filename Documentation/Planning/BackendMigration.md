@@ -1229,19 +1229,38 @@ and the two `conversation-turn/<pk>/summarize_*` actions. Each carries its own r
 of the library's six: a reader who presses "condense" learns that condensing needs a model, not that
 the endpoint is missing.
 
-**Two of them are now implemented (December 2026): `ask/corpus/` and `converse/corpus/`.** They are
-real views in `study/views/corpus.py`, and they are the first thing in this backend to call a model
-provider — through `study/tools/answering.py`, which is the only module that names one. With no key
-configured they answer the same 501, with the same sentence, so a fresh checkout behaves exactly as
-it did; the check comes before the body is validated, because with no key nothing can be answered
-whatever the request said.
+**All six are implemented as of December 2026, and none is a placeholder any more.** They are the
+only model calls in this backend, and every one of them goes through `study/tools/answering.py`,
+the single module that names a provider. With no key configured each answers the same 501, with the
+same sentence, so a fresh checkout behaves exactly as it did — and in all six the key is checked
+*before* the request is judged, because with no key nothing can be answered whatever the request
+said.
 
-They are also where the graph methodology lands: the request body is an operator graph, the engine
-completes it where the dialog left the steps out, and the result is materialised into stamped
-snippets before a model sees it. See `Documentation/Planning/GraphMethodology.md`, sections 5 and 7.
+`ask/corpus/` and `converse/corpus/` are where the graph methodology lands: the request body is an
+operator graph, the engine completes it where the dialog left the steps out, and the result is
+materialised into stamped snippets before a model sees it. See
+`Documentation/Planning/GraphMethodology.md`, sections 5 and 7.
 
-**Four remain**, and all four need the same provider module and no graph work: adding a turn,
-condensing a context, and the two caption writers.
+The other four are `study/views/conversations.py`, with their prompts in `study/tools/summaries.py`
+— carried over close to word for word, because the difference between a telegram-style caption and
+a paraphrase is the whole reason a caption is generated at all. Three decisions in them are worth
+knowing:
+
+- **Continuing a conversation replays the whole of it** — material, every turn in order, then the
+  new question — which is what makes an answer follow from what came before, and why condensing a
+  context exists at all.
+- **A turn carries the conversation's graph forward rather than re-running it.** Re-evaluating could
+  answer from a library that changed under the conversation; a reader who wants different material
+  starts a new one.
+- **A caption writer that gets an answer in the wrong shape saves nothing and answers 502.** The
+  request was fine and this backend was fine; a half-written caption would leave the reader unable
+  to tell by eye which field was the model's and which was their own.
+
+**No test may reach a provider.** `study/tests/provider.py` is how: the configured state is set
+through the real setting rather than inherited from the machine, and a mixin makes building a client
+raise, so a test that forgets to stub an answer fails instead of quietly spending a request. That
+rule was written after a key arrived in the container and a 501 test started answering 200 — which
+means a real request had been sent.
 
 ### One frontend defect found on the way, and fixed
 

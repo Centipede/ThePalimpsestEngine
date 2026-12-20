@@ -40,9 +40,10 @@ class ConversationTurnSerializer(OptionalQueryMixin, serializers.ModelSerializer
 
     The only thing the Vue app writes here is a note -- WorkspaceFoldableSection
     PATCHes `question_note` or `answer_note` when a reader edits the caption of a
-    folded turn. The two summarizing endpoints that used to fill those fields
-    from a model answer 501; typing one by hand is the whole feature that
-    remains, and it works.
+    folded turn. The two summarizing actions fill the same fields from a model,
+    so a caption is either written by hand or generated and then edited; neither
+    route is privileged, and the four fields are plain editable text whichever
+    wrote them.
     """
 
     class Meta:
@@ -70,10 +71,10 @@ class ConversationSerializer(
     """
     A conversation with every turn and reference embedded.
 
-    `turns` is read-only: a turn is added through
-    `conversation/<id>/turns/`, which needs a language model and answers 501, or
-    edited through its own endpoint. Accepting turns nested here would let a
-    client write an answer the system did not produce.
+    `turns` is read-only: a turn is added through `conversation/<id>/turns/`,
+    which asks a language model for the answer, or edited through its own
+    endpoint. Accepting turns nested here would let a client write an answer the
+    system did not produce.
     """
 
     turns = ConversationTurnSerializer(many=True, read_only=True)
