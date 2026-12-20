@@ -9,7 +9,7 @@ contract you can read and diff.
 
 from rest_framework import serializers
 
-from vault.compat import study_references
+from vault.studyrefs import study_references
 from vault.models import (
     Author,
     Book,
@@ -154,12 +154,13 @@ class BookSerializer(serializers.ModelSerializer):
         active = cascade_facets_for_book_bulk(obj, facets, topic_applications)
         return FacetApplicationSerializer(active, many=True).data
 
-    # See vault/compat.py: `study` is not migrated.
+    # The reader's own material attached to this book as a whole. Null when not
+    # asked for; see vault/studyrefs.py.
     def get_question_answers(self, obj):
-        return study_references(self.context, "qas")
+        return study_references(obj, self.context, "qas")
 
     def get_conversations(self, obj):
-        return study_references(self.context, "conversations")
+        return study_references(obj, self.context, "conversations")
 
     def get_studynotes(self, obj):
-        return study_references(self.context, "studynotes")
+        return study_references(obj, self.context, "studynotes")

@@ -277,3 +277,166 @@ class EvaluationTests(TestCase):
         )
         sections = operators.section_queryset_from(picked)
         self.assertEqual(sections.count(), self.book.sections.count())
+
+
+class CompletionTests(SimpleTestCase):
+    """
+    **The engine completes a graph that omits the steps to search blocks.**
+
+    The reading UI sends a union of branches and a branch may be a picking
+    operator and nothing else -- "these three chapters" -- so the engine says the
+    rest rather than rejecting the graph. See the graph methodology, section 7.
+    """
+
+    def searching_branch(self):
+        """A branch that already reaches search blocks, as the dialog builds it."""
+        return {
+            "op_kind": "sequence",
+            "group_purpose": "searching",
+            "operators": [
+                picking([{"obj_kind": "author", "id": 1, "abbrev": "AW"}]),
+                {
+                    "op_kind": "conversion",
+                    "conversion": "descendants",
+                    "input_types": ["author", "book", "section"],
+                    "output_type": "section",
+                },
+                {"op_kind": "representation", "representation": "querysets"},
+                {
+                    "op_kind": "search_postgres_fts",
+                    "query": "harbour",
+                    "input_types": ["section"],
+                    "output_type": "searchblock",
+                },
+            ],
+        }
+
+    def picking_branch(self):
+        return {
+            "op_kind": "sequence",
+            "group_purpose": "picking",
+            "operators": [picking([{"obj_kind": "author", "id": 1, "abbrev": "AW"}])],
+        }
+
+    def test_a_picking_only_sequence_gets_the_steps_appended(self):
+        node = operators.complete_for_searchblocks(
+            operators.parse(self.picking_branch())
+        )
+        self.assertEqual(
+            [op.op_kind for op in node.operators],
+            ["picking", "conversion", "conversion", "representation"],
+        )
+        self.assertEqual(node.operators[-2].output_type, "searchblock")
+
+    def test_a_graph_that_already_reaches_search_blocks_is_left_alone(self):
+        before = self.searching_branch()
+        node = operators.complete_for_searchblocks(operators.parse(before))
+        self.assertEqual(len(node.operators), len(before["operators"]))
+
+    def test_each_branch_of_a_union_is_completed_on_its_own(self):
+        """
+        Completing the union as a whole would merge a search branch's blocks
+        with a picking branch's sections and then convert the merged thing to
+        sections, discarding every hit the search found. So the steps go inside
+        the branches that need them, and nowhere else.
+        """
+        node = operators.complete_for_searchblocks(
+            operators.parse(
+                {
+                    "op_kind": "union",
+                    "operators": [self.picking_branch(), self.searching_branch()],
+                }
+            )
+        )
+        self.assertEqual(node.op_kind, "union")
+        completed, untouched = node.operators
+        self.assertEqual(len(completed.operators), 4)
+        self.assertEqual(len(untouched.operators), 4)
+        self.assertEqual(untouched.operators[-1].op_kind, "search_postgres_fts")
+
+    def test_a_bare_picking_operator_is_wrapped_in_a_sequence(self):
+        node = operators.complete_for_searchblocks(
+            operators.parse(picking([{"obj_kind": "author", "id": 1, "abbrev": "AW"}]))
+        )
+        self.assertEqual(node.op_kind, "sequence")
+        self.assertEqual(node.operators[0].op_kind, "picking")
+        self.assertEqual(len(node.operators), 4)
+
+    def test_a_chain_that_converts_away_again_is_not_counted(self):
+        """
+        `yields_searchblocks` reads the **last** declaring step. A sequence that
+        reaches search blocks and then converts onwards to sections has moved
+        away, and needs completing like any other.
+        """
+        node = operators.parse(
+            {
+                "op_kind": "sequence",
+                "operators": [
+                    {
+                        "op_kind": "conversion",
+                        "conversion": "descendants",
+                        "input_types": ["section"],
+                        "output_type": "searchblock",
+                    },
+                    {
+                        "op_kind": "conversion",
+                        "conversion": "self",
+                        "input_types": ["section"],
+                        "output_type": "section",
+                    },
+                ],
+            }
+        )
+        self.assertFalse(operators.yields_searchblocks(node))
+
+    def test_a_representation_step_does_not_hide_what_a_chain_produces(self):
+        node = operators.parse(
+            {
+                "op_kind": "sequence",
+                "operators": [
+                    {
+                        "op_kind": "conversion",
+                        "conversion": "descendants",
+                        "input_types": ["section"],
+                        "output_type": "searchblock",
+                    },
+                    {"op_kind": "representation", "representation": "querysets"},
+                ],
+            }
+        )
+        self.assertTrue(operators.yields_searchblocks(node))
+
+
+class ConversionCompletesItsInputTests(TestCase):
+    """
+    **Conversion is given querysets and inserts the missing step itself.**
+
+    It used to refuse and tell the caller to add a representation operator,
+    while `merge_querysets` inserted the mirror-image step without a word. The
+    methodology called that inconsistency outstanding work; the two agree now.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.book = factories.make_book(sections=2)
+
+    def test_querysets_are_converted_rather_than_refused(self):
+        sections = operators.eval_representation(
+            RepresentationOperator(op_kind="representation", representation="querysets"),
+            EntityListsData(
+                data_kind="entitylists",
+                section_ids=[s.pk for s in self.book.sections.all()],
+            ),
+        )
+        result = operators.eval_conversion(
+            ConversionOperator(
+                op_kind="conversion",
+                conversion="self",
+                input_types=["section"],
+                output_type="section",
+            ),
+            sections,
+        )
+        self.assertEqual(
+            set(result.section_ids), {s.pk for s in self.book.sections.all()}
+        )

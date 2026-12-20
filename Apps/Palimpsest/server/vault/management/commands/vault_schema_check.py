@@ -15,7 +15,7 @@ this database at all", this answers "and does it hold what Django thinks it
 holds". Both read table names out of the registry rather than hard-coding them,
 so both survive the phase-C rename to `vault_*` without an edit.
 
-It reports four things, and the first two are the ones that matter:
+It reports five things, and the first two are the ones that matter:
 
   * tables a model names and the database does not have
   * columns a model declares and the table does not have, with the type
@@ -24,6 +24,13 @@ It reports four things, and the first two are the ones that matter:
   * columns whose nullability disagrees, which is the quiet one: a model that
     says null=True over a NOT NULL column inserts fine until the first row that
     leaves it out
+  * **tables in the database that no model names at all.** Also expected, and
+    also listed rather than assumed: seven of the old study app's fifteen models
+    were deliberately left out (see study/models/__init__.py), and the honest way
+    to carry that decision forward is to have the check name them every time
+    rather than to describe them in a docstring nobody runs. The prefixes it
+    looks under are derived from the models' own table names, so this follows the
+    phase-C rename like everything else here
 
 It does NOT compare types. Postgres and Django disagree on names for the same
 thing in too many places (`varchar` vs `character varying`, `timestamptz`,
@@ -68,6 +75,7 @@ class Command(BaseCommand):
         actual = self.actual_schema(set(expected))
 
         missing_tables = sorted(t for t in expected if t not in actual)
+        unnamed_tables = self.unnamed_tables(set(expected))
         missing_columns = []
         nullability = []
         extra_columns = []
@@ -98,6 +106,13 @@ class Command(BaseCommand):
                 "Columns in the database that no model declares "
                 "(expected -- check each against the omissions in vault/models/)",
                 extra_columns,
+                benign=True,
+            )
+            self.report(
+                "Tables in the database that no model names "
+                "(expected -- check each against the omissions in "
+                "vault/models/ and study/models/)",
+                unnamed_tables,
                 benign=True,
             )
 
@@ -141,6 +156,36 @@ class Command(BaseCommand):
                         columns[field.column] = field.null
                 expected[model._meta.db_table] = columns
         return expected
+
+    def unnamed_tables(self, named):
+        """
+        Tables under this project's own prefixes that no model describes.
+
+        The prefixes come from the models' own `db_table` values -- today
+        `testbooks` and `teststudy`, tomorrow `vault` and `study` -- so the
+        query never has to be told them and never has to be edited when they
+        change. Everything outside them (auth_user, django_session, the ltree
+        bookkeeping) belongs to somebody else and is none of this check's
+        business.
+        """
+        prefixes = sorted({table.split("_", 1)[0] + "_" for table in named})
+        if not prefixes:
+            return []
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = current_schema()
+                  AND table_type = 'BASE TABLE'
+                  AND table_name LIKE ANY(%s)
+                """,
+                [[f"{prefix}%" for prefix in prefixes]],
+            )
+            found = {row[0] for row in cursor.fetchall()}
+
+        return sorted(found - named)
 
     def actual_schema(self, tables):
         """{table: {column: nullable}}, for the named tables only."""

@@ -9,7 +9,13 @@ dist/
 
 # --- Apps/Palimpsest (the backend stack) ---
 # Container environment and compose interpolation. The *.example files beside
-# these ARE committed; the real ones hold the secret key and the db password.
+# these ARE committed; the real ones hold the secret key, the db password and
+# the model provider keys.
+#
+# The glob matters more than it looks: the environment is layered, so the files
+# here are <family>.env, <family>.<environment>.env, <family>.secrets.env and
+# <family>.local.env, and every one of them ends in .env. A new layer is ignored
+# the moment it is created rather than the moment somebody remembers to add it.
 /Apps/Palimpsest/.env
 /Apps/Palimpsest/docker/env/*.env
 

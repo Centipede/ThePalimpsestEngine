@@ -43,6 +43,7 @@ from vault.tools.corpus.types import (
     QUERYSET_FIELDS,
     QuerysetsData,
     RepresentationOperator,
+    SequenceOperator,
 )
 
 logger = logging.getLogger(__name__)
@@ -215,9 +216,17 @@ def eval_conversion(op, input_data=None):
     if not input_data:
         return EntityListsData(data_kind="entitylists")
     if not isinstance(input_data, EntityListsData):
-        raise NotMigrated(
-            "Conversion takes entity lists, not querysets. Put a representation "
-            "operator before it."
+        # **The engine completes the graph here.** Conversion works on ids, and
+        # what arrived is querysets; the missing step is a representation
+        # operator, and inserting it is the documented behaviour (see the graph
+        # methodology, section 7) rather than refusing and telling the caller to
+        # add one. `merge_querysets` already inserts the mirror-image step, and
+        # the two now agree.
+        input_data = eval_representation(
+            RepresentationOperator(
+                op_kind="representation", representation="entitylists"
+            ),
+            input_data,
         )
 
     for kind in op.input_types:
@@ -636,12 +645,129 @@ HANDLERS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Completing a graph
+# ---------------------------------------------------------------------------
+
+
+def searchblock_chain():
+    """
+    The steps that take picked objects down to search blocks, as querysets.
+
+    Sections first -- a picked author means every section of every book they
+    wrote -- then the blocks derived from those sections, then querysets,
+    because that is the representation anything downstream of a corpus wants.
+    """
+    return [
+        ConversionOperator(
+            op_kind="conversion",
+            conversion="descendants",
+            input_types=["author", "book", "section"],
+            output_type="section",
+        ),
+        ConversionOperator(
+            op_kind="conversion",
+            conversion="descendants",
+            input_types=["section"],
+            output_type="searchblock",
+        ),
+        RepresentationOperator(op_kind="representation", representation="querysets"),
+    ]
+
+
+def complete_for_searchblocks(node):
+    """
+    Append the steps a graph needs to reach search blocks, where it omits them.
+
+    **The reader's screen builds a union of branches, and a branch may be a
+    picking operator and nothing else** -- "these three chapters", with no
+    statement of what to do with them. A graph like that describes material
+    without saying how to reach it, and the engine is allowed to say the rest:
+    see the graph methodology, section 7. Nothing is rejected for being
+    incomplete, and a graph that already names its own route is left exactly as
+    it is.
+
+    Where the completion goes depends on what the node is:
+
+      * a **sequence** is a chain, so the steps go on the end of it;
+      * a **union or an intersection** is a fan of independent branches, and
+        each branch is completed on its own. Completing the fan as a whole would
+        merge a search branch's blocks with a picking branch's sections and then
+        convert the merged thing to sections, silently discarding every hit the
+        search had found;
+      * anything else is wrapped in a sequence with the steps after it.
+
+    The node is modified in place and returned. It is the caller's own parsed
+    graph -- the endpoints parse a fresh one per request -- and a copy would
+    only make the stored `query` disagree with what was evaluated.
+    """
+    if node.op_kind in ("union", "intersection"):
+        if not yields_searchblocks(node):
+            node.operators = [
+                complete_for_searchblocks(child) for child in node.operators
+            ]
+        return node
+
+    if yields_searchblocks(node):
+        return node
+
+    if node.op_kind == "sequence":
+        node.operators.extend(searchblock_chain())
+        return node
+
+    return SequenceOperator(
+        op_kind="sequence",
+        group_name="completed",
+        group_purpose="searching",
+        operators=[node, *searchblock_chain()],
+    )
+
+
+def yields_searchblocks(node):
+    """
+    Whether evaluating `node` ends in search blocks, read off the declarations.
+
+    Static, and deliberately so: it reads `output_type`, which every conversion
+    and every search operator declares, and never evaluates anything. A sequence
+    is judged by its **last** declaring step, because a chain that converts to
+    search blocks and then onwards to sections has moved away again. Picking and
+    representation declare no output type and are transparent here -- picking is
+    judged by what follows it, and representation changes how data travels
+    rather than what it is.
+    """
+    if node.op_kind in ("union", "intersection"):
+        # Every branch, because one branch short of search blocks is a graph
+        # that still needs completing -- in that branch.
+        return bool(node.operators) and all(
+            yields_searchblocks(child) for child in node.operators
+        )
+
+    if node.op_kind == "sequence":
+        for child in reversed(node.operators):
+            if child.op_kind in ("sequence", "union", "intersection"):
+                return yields_searchblocks(child)
+            if getattr(child, "output_type", None) is not None:
+                return child.output_type == "searchblock"
+        return False
+
+    return getattr(node, "output_type", None) == "searchblock"
+
+
 def section_queryset_from(data_node):
     """
     Every section a data node reaches, as a queryset.
 
-    The conversion the search view does by hand, available to anything else that
-    needs a corpus as sections.
+    **This builds a one-node graph and evaluates it, which is the toolbox being
+    used as intended.** The operators are for code as much as for the reader's
+    screen; what the screen needs is to be kept from composing a graph that
+    cannot work, and code that names an operator and its parameters outright has
+    already said what it means. The same holds for an agent composing one later.
+
+    What code and agents can both do is drift from a vocabulary that keeps
+    growing -- the one here has `conversion`, `descendants` and three input
+    kinds hard-coded -- so a cheap validity check over an assembled graph will
+    earn its place. It does not exist yet, and this is where its absence would
+    first be felt.
     """
     resolved = eval_conversion(
         ConversionOperator(

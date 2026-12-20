@@ -1,5 +1,24 @@
 # The Palimpsest stack.
 #
+# **Container environment is layered**, and every service builds its layers the
+# same way, lowest precedence first:
+#
+#   docker/env/<service>.env                  base, committed as .example, required
+#   docker/env/<service>.<env>.env            per-environment: development, production
+#   docker/env/<service>.secrets.env          API keys and anything else that must not
+#                                             be read by someone with the repository
+#   docker/env/<service>.local.env            one machine, one developer, last word
+#
+# `<env>` comes from PALIMPSEST_ENV in the root .env, defaulting to development.
+# Later files win; **only the base is required**. A stack with no secrets and no
+# local file comes up exactly as before, which is the property that makes it
+# safe to add a layer: nothing has to exist before it is needed.
+#
+# The split is by *lifetime and audience*, not by subject: the base says what
+# the service is, the environment layer what differs between here and there, the
+# secrets layer what may not be committed, the local layer what is nobody else's
+# business. A value in the wrong layer is how a key reaches a repository.
+#
 # An explicit project name, because without one Compose derives it from the
 # directory -- and the old stack would then be liable to share container and
 # volume namespaces with this one. Port separation does not protect against that.
@@ -20,6 +39,12 @@ services:
     restart: unless-stopped
     env_file:
       - docker/env/postgres.env
+      - path: docker/env/postgres.${PALIMPSEST_ENV:-development}.env
+        required: false
+      - path: docker/env/postgres.secrets.env
+        required: false
+      - path: docker/env/postgres.local.env
+        required: false
     volumes:
       - pgdata:/var/lib/postgresql/data/
     ports:
@@ -44,8 +69,23 @@ services:
         APP_GID: "${APP_GID:-9000}"
     restart: unless-stopped
     env_file:
+      # Both families, each layered. Postgres first: django.env is the later
+      # word on anything the two happen to share.
       - docker/env/postgres.env
+      - path: docker/env/postgres.${PALIMPSEST_ENV:-development}.env
+        required: false
+      - path: docker/env/postgres.secrets.env
+        required: false
+      - path: docker/env/postgres.local.env
+        required: false
       - docker/env/django.env
+      - path: docker/env/django.${PALIMPSEST_ENV:-development}.env
+        required: false
+      # Where the model provider keys go. See django.secrets.env.example.
+      - path: docker/env/django.secrets.env
+        required: false
+      - path: docker/env/django.local.env
+        required: false
     volumes:
       - ./server:/app
       - django_static:/srv/django-static
@@ -60,6 +100,11 @@ services:
       retries: 12
       start_period: 40s
 
+  # No env_file here, deliberately. nginx renders its config through envsubst,
+  # so anything in this service's environment is a candidate for appearing in a
+  # served file -- and NGINX_ENVSUBST_FILTER below is the only thing stopping
+  # that. Giving this service a secrets layer would put a key one typo in a
+  # filter regex away from being public.
   web:
     image: palimpsest-web
     build:

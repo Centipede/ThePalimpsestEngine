@@ -106,6 +106,28 @@ class NotMigratedTests(RoutesTestCase):
         anonymous = APIClient()
         self.assertEqual(anonymous.get("/api/vault/nonsense/").status_code, 501)
 
+    def test_the_catch_all_does_not_suppress_the_appended_slash(self):
+        """
+        Mounting a catch-all switches `APPEND_SLASH` off for the whole prefix,
+        because Django appends the slash by noticing a path did *not* resolve.
+        The library's own calls all carry the slash, so nothing here depends on
+        this today -- it is asserted on both prefixes because the study side was
+        broken by exactly this and the next unslashed call could be either.
+        """
+        response = self.client.get(f"/api/vault/book/{self.book.machine_name}")
+        self.assertEqual(response.status_code, 301)
+        self.assertEqual(
+            response["Location"], f"/api/vault/book/{self.book.machine_name}/"
+        )
+
+    def test_a_path_that_is_absent_with_or_without_the_slash_is_not_redirected(self):
+        """
+        The catch-all matches the slashed form too, so the naive check calls
+        every path valid and answers a *permanent* redirect -- which a browser
+        caches -- before giving the same 501 one request later.
+        """
+        self.assertEqual(self.client.get("/api/vault/nonsense").status_code, 501)
+
 
 class MaintenanceRouteTests(RoutesTestCase):
     def section_kwargs(self):

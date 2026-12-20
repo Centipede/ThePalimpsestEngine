@@ -54,6 +54,19 @@ django-cors-headers
 # `manage.py runserver` in the container.
 gunicorn
 
+# The two endpoints that ask a language model about the library: study's
+# ask/corpus and converse/corpus. Reached through study/tools/answering.py and
+# nowhere else, so swapping the provider is one module -- which matters, because
+# which provider a reader should set up is a question this project has not
+# answered yet.
+openai
+
+# An answer comes back as markdown and the reading UI wants `answer_html`
+# beside it. Rendering it server-side is what the old server did and what the
+# stored row needs: a conversation re-read later should not depend on the
+# frontend's renderer of the day.
+markdown
+
 # So the regeneration command above works inside the container, with no Python
 # toolchain needed on the host.
 pip-tools

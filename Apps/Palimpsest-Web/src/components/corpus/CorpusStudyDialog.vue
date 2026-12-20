@@ -21,10 +21,14 @@
             ></sl-textarea>
 
             <div class="llm-settings">
+              <!--
+                One model, because one model is what the backend is tested
+                against. The list was four strings typed in here and the chosen
+                one was never sent; it is sent now. A real scheme -- the backend
+                saying which models it has keys and names for -- is still to be
+                designed, and that is where the list should come from.
+              -->
               <sl-select label="Model" :value="selectedModel" @sl-change="selectedModel = $event.target.value">
-                <sl-option value="gpt-4o">GPT 4o</sl-option>
-                <sl-option value="gpt-4.1-mini">GPT 4.1 Mini</sl-option>
-                <sl-option value="gpt-5.1-mini">GPT 5.1 Mini</sl-option>
                 <sl-option value="gpt-5.6-luna">GPT 5.6 Luna</sl-option>
               </sl-select>
 
@@ -307,6 +311,7 @@ async function handleStartTalk() {
   const request: ConverseCorpusRequest = {
     question: question.value,
     system_prompt: `You are a ${selectedStyle.value} assistant. Use the provided context to answer the user question. Format as markdown.`,
+    model: selectedModel.value,
     graph: corpusQuery.value
   };
 
@@ -345,6 +350,7 @@ async function handleGetAnswer() {
     style: selectedStyle.value,
     question: question.value,
     system_prompt: `You are a ${selectedStyle.value} assistant. Use the provided passages to answer the question. Format as markdown.`,
+    model: selectedModel.value,
     graph: corpusQuery.value
   };
 

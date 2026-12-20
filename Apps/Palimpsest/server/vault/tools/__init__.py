@@ -26,6 +26,13 @@ The generation half is not here yet and may never be in this process. When it
 arrives it belongs in this same package, beside its pure counterpart, under a
 name that says which half it is.
 
+**The first model call in this backend did not land here**, and that is not a
+breach of the rule. `study/tools/answering.py` asks a language model a reader's
+question about material from the library; it is study-side work, it imports no
+vault tool, and the grep above still comes back with nothing but this docstring.
+What this package gained for it is `corpus/materialise.py`, which prepares the
+material and calls nothing -- the pure counterpart, arriving first.
+
 **No re-exporting from this file.** Callers import the module they mean --
 `from vault.tools import manifests`, `from vault.tools.curation import
 merge_contexts` -- which keeps the dependency graph readable and is the old
