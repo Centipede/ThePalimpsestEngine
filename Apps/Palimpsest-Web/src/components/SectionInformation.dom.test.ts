@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { mount, flushPromises } from '@vue/test-utils';
-import type { FindingOccurrence, SectionFindings } from '../types/library';
+import type { FindingOccurrence, SectionEssentials, SectionFindings } from '../types/library';
 import { useFacetsStore } from '../stores/facets';
 import SectionInformation from './SectionInformation.vue';
 
@@ -57,17 +57,30 @@ function findings(sectionFew: Record<string, FindingOccurrence[]>): SectionFindi
     return { contexts: {}, section_one: {}, section_few: sectionFew, section_many: {} };
 }
 
-async function mountRecord(sectionFew: Record<string, FindingOccurrence[]>) {
+/**
+ * Stands in for DescriptorPopup, which needs a real anchor and Shoelace's popup.
+ * It renders its slot only while `open`, so a test can ask what the one card is
+ * showing - and, just as much to the point, that it is showing nothing.
+ */
+const popupStub = {
+    props: ['open'],
+    template: '<div v-if="open" class="popup-stub"><slot /></div>',
+};
+
+async function mountRecord(
+    sectionFew: Record<string, FindingOccurrence[]>,
+    essentials: SectionEssentials | null = null,
+) {
     const wrapper = mount(SectionInformation, {
         props: {
             machineName: 'a-book',
             sectionPath: 'main.ch1',
             findings: findings(sectionFew),
-            essentials: null,
+            essentials,
         },
         global: {
             config: { compilerOptions: { isCustomElement: (tag: string) => tag.startsWith('sl-') } },
-            stubs: { DescriptorPopup: true },
+            stubs: { DescriptorPopup: popupStub },
         },
     });
     await flushPromises();
@@ -110,5 +123,100 @@ describe('SectionInformation tag ordering', () => {
     it('reports no information when every bucket is empty', async () => {
         const wrapper = await mountRecord({});
         expect(wrapper.find('.summary-info-record__empty').exists()).toBe(true);
+    });
+});
+
+/**
+ * The two denser digest fields, reachable from the same card the findings pills use.
+ * What needs guarding is the shared state: one card, whichever opened it.
+ */
+describe('SectionInformation summary buttons', () => {
+    function essentials(fields: { prose_summary?: string; llm_summary?: string; theme?: string }): SectionEssentials {
+        return {
+            digest: {
+                caption: 'A caption',
+                theme: '',
+                brief_summary: 'The short one.',
+                prose_summary: null,
+                llm_summary: null,
+                ...fields,
+            },
+        } as never;
+    }
+
+    function person(id: number, name: string): FindingOccurrence {
+        return { ...occurrence(id, name), extracted_data: { name, role: 'a consul' } };
+    }
+
+    const summaryLabels = (wrapper: Awaited<ReturnType<typeof mountRecord>>) =>
+        wrapper.findAll('.summary-info-record__summaries .summary-badge').map(el => el.text());
+
+    const summaryButtons = (wrapper: Awaited<ReturnType<typeof mountRecord>>) =>
+        wrapper.findAll('.summary-info-record__summaries .facet-badge-button');
+
+    it('offers a button only for the fields the digest carries', async () => {
+        expect(summaryLabels(await mountRecord({}, essentials({ prose_summary: 'Long prose.' }))))
+            .toEqual(['Full Summary']);
+
+        expect(summaryLabels(await mountRecord({}, essentials({ llm_summary: 'Dense facts.' }))))
+            .toEqual(['Machine Summary']);
+
+        expect(summaryLabels(await mountRecord({}, essentials({
+            prose_summary: 'Long prose.',
+            llm_summary: 'Dense facts.',
+        })))).toEqual(['Full Summary', 'Machine Summary']);
+    });
+
+    it('offers nothing for a digest whose denser fields are blank or whitespace', async () => {
+        const wrapper = await mountRecord({}, essentials({ prose_summary: '   ', llm_summary: '' }));
+        expect(wrapper.find('.summary-info-record__summaries').exists()).toBe(false);
+    });
+
+    it('opens the summary in the card and closes it on a second click', async () => {
+        const wrapper = await mountRecord({}, essentials({ prose_summary: 'Long prose.' }));
+        expect(wrapper.find('.popup-stub').exists()).toBe(false);
+
+        await summaryButtons(wrapper)[0].trigger('click');
+        expect(wrapper.find('.popup-stub').text()).toContain('Long prose.');
+        expect(summaryButtons(wrapper)[0].attributes('aria-expanded')).toBe('true');
+
+        await summaryButtons(wrapper)[0].trigger('click');
+        expect(wrapper.find('.popup-stub').exists()).toBe(false);
+    });
+
+    it('renders the summary as markdown', async () => {
+        const wrapper = await mountRecord({}, essentials({
+            prose_summary: '## Heading\n\n- first\n- second\n\n**bold** text.',
+        }));
+
+        await summaryButtons(wrapper)[0].trigger('click');
+        const card = wrapper.find('.popup-stub');
+        expect(card.findAll('li').map(el => el.text())).toEqual(['first', 'second']);
+        expect(card.find('strong').text()).toBe('bold');
+        expect(card.text()).not.toContain('##');
+    });
+
+    it('swaps the card between a findings pill and a summary rather than stacking them', async () => {
+        const wrapper = await mountRecord(
+            { people: [person(1, 'Caesar')] },
+            essentials({ prose_summary: 'Long prose.' }),
+        );
+
+        await wrapper.findAll('.summary-info-record__tag-list .facet-badge-button')[0].trigger('click');
+        expect(wrapper.findAll('.popup-stub')).toHaveLength(1);
+        expect(wrapper.find('.popup-stub').text()).toContain('a consul');
+
+        await summaryButtons(wrapper)[0].trigger('click');
+        expect(wrapper.findAll('.popup-stub')).toHaveLength(1);
+        expect(wrapper.find('.popup-stub').text()).toContain('Long prose.');
+        expect(wrapper.find('.popup-stub').text()).not.toContain('a consul');
+        expect(wrapper.findAll('.summary-info-record__tag-list .facet-badge-button')[0].attributes('aria-expanded'))
+            .toBe('false');
+    });
+
+    it('counts a digest carrying only a machine summary as information', async () => {
+        const wrapper = await mountRecord({}, essentials({ llm_summary: 'Dense facts.' }));
+        expect(wrapper.find('.summary-info-record__empty').exists()).toBe(false);
+        expect(summaryLabels(wrapper)).toEqual(['Machine Summary']);
     });
 });

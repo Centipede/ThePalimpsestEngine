@@ -13,6 +13,20 @@
           <h4 v-if="data.essentials?.digest?.theme" class="summary-info-record__theme">{{ data.essentials.digest.theme }}</h4>
           <p v-if="data.essentials?.digest?.brief_summary" class="summary-info-record__brief">{{ data.essentials.digest.brief_summary }}</p>
 
+          <div v-if="availableSummaries.length > 0" class="summary-info-record__summaries">
+            <button
+              v-for="summary in availableSummaries"
+              :key="summary.key"
+              type="button"
+              class="facet-badge-button"
+              :aria-expanded="isOpenSummary(summary.key)"
+              :aria-controls="isOpenSummary(summary.key) ? popupId : undefined"
+              @click="toggleSummary(summary.key, $event)"
+            >
+              <sl-badge pill class="summary-badge">{{ summary.label }}</sl-badge>
+            </button>
+          </div>
+
           <br v-if="sectionOneDescriptors.length > 0">
 
           <component
@@ -31,8 +45,8 @@
                   v-if="hasNameRoleText(occ.extracted_data)"
                   type="button"
                   class="facet-badge-button"
-                  :aria-expanded="activeOccurrence?.id === occ.id"
-                  :aria-controls="activeOccurrence?.id === occ.id ? popupId : undefined"
+                  :aria-expanded="isOpenOccurrence(occ)"
+                  :aria-controls="isOpenOccurrence(occ) ? popupId : undefined"
                   @click="toggleOccurrence(occ, $event)"
                 >
                   <sl-badge
@@ -63,15 +77,22 @@
 
     <DescriptorPopup
       :anchor="anchorEl"
-      :open="!!activeDescriptor"
+      :open="popupOpen"
       :card-id="popupId"
-      :label="activeOccurrence?.name"
+      :label="popupLabel"
+      :style="activeSummary ? { '--card-max-width': '40rem' } : undefined"
       @close="closePopup"
     >
       <component
         v-if="activeDescriptor"
         :is="activeDescriptor.component"
         v-bind="activeDescriptor.props"
+      />
+      <ProseSummary
+        v-else-if="activeSummary"
+        :title="activeSummary.label"
+        :text="activeSummary.text"
+        :breaks="activeSummary.breaks"
       />
     </DescriptorPopup>
   </div>
@@ -88,6 +109,7 @@ import type {
 import { apiFetch } from '../api';
 import { useFacetsStore } from '../stores/facets';
 import DescriptorPopup from './descriptors/DescriptorPopup.vue';
+import ProseSummary from './descriptors/ProseSummary.vue';
 import { resolveDescriptor, hasNameRoleText, type ResolvedDescriptor } from '../utils/descriptors';
 import { facetOrderedEntries, byFindingName } from '../utils/findingOrder';
 
@@ -199,9 +221,39 @@ const sectionFewGroups = computed<[string, FindingOccurrence[]][]>(() =>
     .map(([facetPlural, occurrences]): [string, FindingOccurrence[]] =>
       [facetPlural, [...occurrences].sort(byFindingName)]));
 
-// --- section_few: click a pill to see its extracted data ---------------------
+// --- the card: one at a time, opened by a pill or by a summary button --------
 
-const activeOccurrence = ref<FindingOccurrence | null>(null);
+/**
+ * The two denser fields of the digest, offered as buttons beside the findings
+ * pills. `breaks` is a fact about how each was written, not a house style: the
+ * prose summary comes in paragraphs, while the machine summary tends to arrive
+ * as wrapped lines that would otherwise collapse into a wall.
+ */
+const SUMMARY_FIELDS = [
+  { key: 'prose_summary', label: 'Full Summary', breaks: false },
+  { key: 'llm_summary', label: 'Machine Summary', breaks: true },
+] as const;
+
+type SummaryKey = (typeof SUMMARY_FIELDS)[number]['key'];
+
+/** Only the fields this section actually has - an empty card is never openable. */
+const availableSummaries = computed(() =>
+  SUMMARY_FIELDS.filter(field => !!summaryText(field.key)));
+
+function summaryText(key: SummaryKey): string {
+  return data.value?.essentials?.digest?.[key]?.trim() || '';
+}
+
+/**
+ * What the one card is showing. A discriminated union rather than two refs,
+ * because the card is shared: opening a summary must close a pill's card and
+ * the other way round, and one ref makes that true by construction.
+ */
+type ActivePopup =
+  | { kind: 'occurrence'; occ: FindingOccurrence }
+  | { kind: 'summary'; key: SummaryKey };
+
+const activePopup = ref<ActivePopup | null>(null);
 const anchorEl = ref<HTMLElement | null>(null);
 // Unique per information record — a table of contents mounts many of these.
 const popupId = useId();
@@ -212,28 +264,61 @@ const popupId = useId();
 const SECTION_FEW_RENDER_METHOD = 'name_role_text';
 
 const activeDescriptor = computed<ResolvedDescriptor | null>(() =>
-  activeOccurrence.value
-    ? resolveDescriptor(SECTION_FEW_RENDER_METHOD, activeOccurrence.value.extracted_data)
+  activePopup.value?.kind === 'occurrence'
+    ? resolveDescriptor(SECTION_FEW_RENDER_METHOD, activePopup.value.occ.extracted_data)
     : null
 );
 
+const activeSummary = computed(() => {
+  if (activePopup.value?.kind !== 'summary') return null;
+  const key = activePopup.value.key;
+  const field = SUMMARY_FIELDS.find(f => f.key === key);
+  const text = summaryText(key);
+  // The text can go away under an open card: the section findings reload, or a
+  // sectionPath change races the watch below.
+  return field && text ? { ...field, text } : null;
+});
+
+// Open on content, not on intent, so neither path can raise an empty card.
+const popupOpen = computed(() => !!activeDescriptor.value || !!activeSummary.value);
+
+const popupLabel = computed(() =>
+  activePopup.value?.kind === 'occurrence'
+    ? activePopup.value.occ.name
+    : activeSummary.value?.label);
+
+const isOpenOccurrence = (occ: FindingOccurrence) =>
+  activePopup.value?.kind === 'occurrence' && activePopup.value.occ.id === occ.id;
+
+const isOpenSummary = (key: SummaryKey) =>
+  activePopup.value?.kind === 'summary' && activePopup.value.key === key;
+
 function toggleOccurrence(occ: FindingOccurrence, event: MouseEvent) {
-  if (activeOccurrence.value?.id === occ.id) {
+  if (isOpenOccurrence(occ)) {
     closePopup();
     return;
   }
   anchorEl.value = event.currentTarget as HTMLElement;
-  activeOccurrence.value = occ;
+  activePopup.value = { kind: 'occurrence', occ };
+}
+
+function toggleSummary(key: SummaryKey, event: MouseEvent) {
+  if (isOpenSummary(key)) {
+    closePopup();
+    return;
+  }
+  anchorEl.value = event.currentTarget as HTMLElement;
+  activePopup.value = { kind: 'summary', key };
 }
 
 function closePopup() {
-  activeOccurrence.value = null;
+  activePopup.value = null;
   anchorEl.value = null;
 }
 
 const hasInformation = computed(() => {
   if (!data.value) return false;
-  const hasDigest = !!(data.value.essentials?.digest && (data.value.essentials.digest.theme || data.value.essentials.digest.brief_summary || data.value.essentials.digest.prose_summary));
+  const hasDigest = !!(data.value.essentials?.digest && (data.value.essentials.digest.theme || data.value.essentials.digest.brief_summary || data.value.essentials.digest.prose_summary || data.value.essentials.digest.llm_summary));
   const hasSectionOne = sectionOneDescriptors.value.length > 0;
   const hasSectionFew = !!data.value.findings?.section_few && Object.values(data.value.findings.section_few).some(occ => occ.length > 0);
   return hasDigest || hasSectionOne || hasSectionFew;
@@ -309,6 +394,28 @@ function getFacetLabel(facetPlural: string) {
   display: flex;
   flex-wrap: wrap;
   gap: 0.25rem;
+}
+
+/* Summary buttons sit with the prose, not with the findings: outlined rather
+   than filled, so they read as a way in to more text and not as another pill. */
+.summary-info-record__summaries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.6rem;
+}
+
+.summary-badge::part(base) {
+  background-color: transparent;
+  border-color: var(--sl-color-neutral-400);
+  color: var(--color-text-muted);
+  font-weight: 500;
+}
+
+.facet-badge-button:hover .summary-badge::part(base),
+.facet-badge-button[aria-expanded="true"] .summary-badge::part(base) {
+  border-color: var(--sl-color-primary-600);
+  color: var(--sl-color-primary-700);
 }
 
 .facet-badge::part(base) {
