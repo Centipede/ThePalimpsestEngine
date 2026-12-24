@@ -2,7 +2,7 @@
   <div class="name-role-text">
     <h5 v-if="name_role_text.name" class="name-role-text__name">{{ name_role_text.name }}</h5>
     <div v-if="name_role_text.role" class="name-role-text__role">{{ name_role_text.role }}</div>
-    <div v-if="name_role_text.quote" class="name-role-text__divider"></div>
+    <div v-if="hasQuoteRule" class="name-role-text__divider"></div>
     <blockquote v-if="name_role_text.quote" class="name-role-text__quote">{{ name_role_text.quote }}</blockquote>
     <div v-if="hasBody" class="name-role-text__divider"></div>
     <p v-if="name_role_text.full_description" class="name-role-text__prose">{{ name_role_text.full_description }}</p>
@@ -17,11 +17,17 @@ const props = defineProps<{
   name_role_text: NameRoleText;
 }>();
 
-// The divider only earns its place when there is a header above it - a name or a role -
-// and something below it, which is the quote, the prose, or both.
-const hasBody = computed(() =>
-  !!(props.name_role_text.quote || props.name_role_text.full_description) &&
+// A rule earns its place only with something on both sides of it, so a card never
+// opens on a rule and never ends with one. The quote's rule needs the header above
+// it; the prose's needs the header or the quote.
+const hasQuoteRule = computed(() =>
+  !!props.name_role_text.quote &&
   !!(props.name_role_text.name || props.name_role_text.role)
+);
+
+const hasBody = computed(() =>
+  !!props.name_role_text.full_description &&
+  !!(props.name_role_text.name || props.name_role_text.role || props.name_role_text.quote)
 );
 </script>
 
