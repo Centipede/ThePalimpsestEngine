@@ -230,7 +230,7 @@ const sectionFewGroups = computed<[string, FindingOccurrence[]][]>(() =>
  * as wrapped lines that would otherwise collapse into a wall.
  */
 const SUMMARY_FIELDS = [
-  { key: 'prose_summary', label: 'Full Summary', breaks: false },
+  { key: 'prose_summary', label: 'Full Summary', breaks: true },
   { key: 'llm_summary', label: 'Machine Summary', breaks: true },
 ] as const;
 
