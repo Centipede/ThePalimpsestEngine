@@ -192,6 +192,8 @@ export interface CentralGeographicalArea {
 export interface NameRoleText {
     name: string;
     role: string;
+    /** One quote from the text, picked by the extraction as the most telling. */
+    quote?: string;
     full_description: string;
 }
 

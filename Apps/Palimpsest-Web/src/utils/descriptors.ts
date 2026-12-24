@@ -52,6 +52,7 @@ export function hasNameRoleText(data: Record<string, any> | null | undefined): b
   if (!data) return false;
   return !!(
     (typeof data.role === 'string' && data.role.trim()) ||
+    (typeof data.quote === 'string' && data.quote.trim()) ||
     (typeof data.full_description === 'string' && data.full_description.trim())
   );
 }

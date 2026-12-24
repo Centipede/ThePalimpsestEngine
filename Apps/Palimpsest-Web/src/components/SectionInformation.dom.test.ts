@@ -144,8 +144,13 @@ describe('SectionInformation summary buttons', () => {
         } as never;
     }
 
+    // The quote inside extracted_data is the descriptor's own, and deliberately not the
+    // occurrence-level `quote ${id}` above: only the former belongs in the card.
     function person(id: number, name: string): FindingOccurrence {
-        return { ...occurrence(id, name), extracted_data: { name, role: 'a consul' } };
+        return {
+            ...occurrence(id, name),
+            extracted_data: { name, role: 'a consul', quote: 'Alea iacta est.' },
+        };
     }
 
     const summaryLabels = (wrapper: Awaited<ReturnType<typeof mountRecord>>) =>
@@ -205,6 +210,7 @@ describe('SectionInformation summary buttons', () => {
         await wrapper.findAll('.summary-info-record__tag-list .facet-badge-button')[0].trigger('click');
         expect(wrapper.findAll('.popup-stub')).toHaveLength(1);
         expect(wrapper.find('.popup-stub').text()).toContain('a consul');
+        expect(wrapper.find('.popup-stub').text()).toContain('Alea iacta est.');
 
         await summaryButtons(wrapper)[0].trigger('click');
         expect(wrapper.findAll('.popup-stub')).toHaveLength(1);
@@ -212,6 +218,17 @@ describe('SectionInformation summary buttons', () => {
         expect(wrapper.find('.popup-stub').text()).not.toContain('a consul');
         expect(wrapper.findAll('.summary-info-record__tag-list .facet-badge-button')[0].attributes('aria-expanded'))
             .toBe('false');
+    });
+
+    it('shows the extracted quote in the card, as a blockquote under the role', async () => {
+        const wrapper = await mountRecord({ people: [person(1, 'Caesar')] });
+
+        await wrapper.findAll('.summary-info-record__tag-list .facet-badge-button')[0].trigger('click');
+        const quote = wrapper.find('.popup-stub blockquote');
+        expect(quote.exists()).toBe(true);
+        expect(quote.text()).toBe('Alea iacta est.');
+        // The occurrence's own quote field has no business in this card.
+        expect(wrapper.find('.popup-stub').text()).not.toContain('quote 1');
     });
 
     it('counts a digest carrying only a machine summary as information', async () => {

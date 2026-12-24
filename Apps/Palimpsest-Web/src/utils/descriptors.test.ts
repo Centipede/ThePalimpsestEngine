@@ -53,9 +53,13 @@ describe('hasNameRoleText', () => {
     expect(hasNameRoleText({ name: 'Ludvig XIII', role: '', full_description: 'En historisk konge…' })).toBe(true);
   });
 
+  it('is true when only a quote is present, so the card can show it', () => {
+    expect(hasNameRoleText({ name: 'Ludvig XIII', quote: 'Jeg er staten.' })).toBe(true);
+  });
+
   it('is false for a bare name, so no empty card can be opened', () => {
     expect(hasNameRoleText({ name: 'Ludvig XIII' })).toBe(false);
-    expect(hasNameRoleText({ name: 'Ludvig XIII', role: '   ', full_description: '' })).toBe(false);
+    expect(hasNameRoleText({ name: 'Ludvig XIII', role: '   ', quote: '  ', full_description: '' })).toBe(false);
   });
 
   it('is false for missing or null extracted data', () => {
@@ -65,6 +69,6 @@ describe('hasNameRoleText', () => {
   });
 
   it('ignores non-string values', () => {
-    expect(hasNameRoleText({ role: 42, full_description: {} } as any)).toBe(false);
+    expect(hasNameRoleText({ role: 42, quote: [], full_description: {} } as any)).toBe(false);
   });
 });
