@@ -147,6 +147,34 @@ the transaction rather than the privilege, which reads as "the grant did not wor
 **Do not grant DDL.** No `CREATE`, no `ALTER`, no ownership. This role writes rows into tables the
 old Django owns and defines, and that asymmetry is the safety model of the whole phase.
 
+### Reaching that database from inside the container
+
+The old Postgres is published on the host; the API is in a container, so `localhost` is wrong by one
+network namespace. `docker-compose.yml` defines **`palimpsest-host`** as an alias for the host
+gateway on the `api` service, and `POSTGRES_HOST=palimpsest-host` then works on Linux and Docker
+Desktop alike.
+
+The alias is deliberately **not** named `host.docker.internal`, which is the usual cross-platform
+recipe. Docker Desktop injects that name itself, and its gateway address varies with Desktop's
+subnet; adding our own entry for it would put two `/etc/hosts` lines under one name whose values can
+disagree — a macOS-only bug, found by whoever is unluckiest. A distinct name shadows nothing, and an
+existing `postgres.env` on a Mac keeps working unchanged.
+
+The endpoint lives in `docker/env/postgres.production.env` (selected by `PALIMPSEST_ENV=production`),
+not in the base layer — see section 7 for why the layers are split by lifetime and audience.
+
+Three failures that look alike from the outside, when the host is Linux:
+
+| Symptom | Cause |
+|---|---|
+| `dbwait` exit 1 | no alias (DNS failure, reads as "nothing listening"), **or** the port published on `127.0.0.1` — unreachable from another namespace whatever the host and port say |
+| `dbwait` exit 2 | reached it, login refused: role, password, database name, or a `pg_hba.conf` line narrowed to a subnet that excludes the bridge's `172.x.x.x` |
+| `dbwait` exit 3 | connected and authenticated, cannot read — a missing `GRANT`, or the live schema is not what these models describe (risk 9) |
+
+Check `HostIp` with `docker inspect` before anything else. And note that publishing on `0.0.0.0`
+exposes the database to the LAN, with Docker's rules sitting ahead of the chains `ufw` manages — so
+`ufw deny` on that port commonly does nothing. Verify from another machine, not from the host.
+
 ### Phase B also requires freezing the old side
 
 Nothing here assumes the old Django stops writing — that is the point. But a **schema** change on

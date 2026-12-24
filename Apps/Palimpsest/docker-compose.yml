@@ -68,6 +68,19 @@ services:
         APP_UID: "${APP_UID:-9000}"
         APP_GID: "${APP_GID:-9000}"
     restart: unless-stopped
+    # How shared mode reaches the old Postgres, which is published on the host.
+    # A native Docker daemon (Linux) has no name for the host at all; Docker
+    # Desktop injects host.docker.internal. This alias gives both the same name.
+    #
+    # Deliberately NOT "host.docker.internal:host-gateway", which is the usual
+    # cross-platform recipe. On Docker Desktop that adds a SECOND /etc/hosts
+    # entry for a name Desktop already manages, and Desktop's gateway address
+    # varies with its subnet -- a duplicate whose two values can disagree is a
+    # Mac-only bug waiting to be filed. Our own name shadows nothing: on macOS
+    # host.docker.internal keeps Desktop's value, and an existing postgres.env
+    # that uses it needs no change.
+    extra_hosts:
+      - "palimpsest-host:host-gateway"
     env_file:
       # Both families, each layered. Postgres first: django.env is the later
       # word on anything the two happen to share.
