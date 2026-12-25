@@ -46,6 +46,7 @@ It is deliberately not pervasive: it covers corpus retrieval, search, and the ma
 - Each weekend (Saturday-Sunday) is where the actual development happens. First order of business is to wrap up the planning branch.
 - When the weekend finishes, the result is squash merged into the main branch.
 - Copy PR description into the squash commit.
+- A PR for a branch named `planning/week-xx` must have a title that begins with `Planning week XX - `, followed by the rest of the title. So the branch `planning/week-52` gets `Planning week 52 - Section summaries and the runner plan`.
 - The PR message must look like:
 
 ```
