@@ -111,7 +111,9 @@ watch(
   position: relative;
   box-sizing: border-box;
   width: max-content;
-  max-width: min(28rem, calc(100vw - 2rem));
+  /* --card-max-width lets the opener ask for a wider card - a long summary wants
+     more measure than a finding's few lines. The window clamp is not negotiable. */
+  max-width: min(var(--card-max-width, 28rem), calc(100vw - 2rem));
   max-height: var(--auto-size-available-height, none);
   overflow-y: auto;
   padding: 0.75rem 2.25rem 0.85rem 0.9rem;

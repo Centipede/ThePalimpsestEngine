@@ -26,6 +26,13 @@ class BackgroundJobSerializer(serializers.ModelSerializer):
             "in_section",
             "started_at",
             "stopped_at",
+            # Beside stopped_at because it is the only thing that gives that
+            # timestamp a meaning: stopping is what releasing a slice does, so a
+            # job between slices and a job the runner has given up on are the
+            # same pair of timestamps. Null on both of the old worker's rows and
+            # on every ordinary release; the slug is sent as it is, and the pane
+            # is what says it in words.
+            "stopped_reason",
             "finished_at",
             "gather_info_status",
         ]

@@ -3,8 +3,12 @@ import type { BackgroundJob } from '../types/library';
 /**
  * What a job's timestamps say about it. `stopped` means a thread picked the job up and
  * released it again without finishing: more work remains, but nothing is running.
+ *
+ * `abandoned` is the one state the timestamps cannot express. Releasing a slice is what
+ * stopping *is*, so a job waiting for its next slice and a job the runner has given up on
+ * carry the same started/stopped pair - only `stopped_reason` tells them apart.
  */
-export type JobState = 'queued' | 'running' | 'stopped' | 'finished';
+export type JobState = 'queued' | 'running' | 'stopped' | 'abandoned' | 'finished';
 
 /** The label used for the task's own root section, which has no path below the root. */
 export const ROOT_LABEL = '(root)';
@@ -19,10 +23,11 @@ export interface JobRow {
 }
 
 const GLYPHS: Record<JobState, string> = {
-    queued: '◌',   // dotted circle: nothing has touched it
-    running: '◐',  // half-filled circle: a thread is working on it
-    stopped: '●',  // filled circle: started and released again
-    finished: '✔', // check: finished_at is set
+    queued: '◌',    // dotted circle: nothing has touched it
+    running: '◐',   // half-filled circle: a thread is working on it
+    stopped: '●',   // filled circle: started and released again
+    abandoned: '⊘', // struck circle: released and not coming back
+    finished: '✔',  // check: finished_at is set
 };
 
 export function jobGlyph(state: JobState): string {
@@ -32,9 +37,25 @@ export function jobGlyph(state: JobState): string {
 export function jobState(job: BackgroundJob): JobState {
     // finished_at wins: a finished job reads as done whatever its start/stop pair looks like.
     if (job.finished_at) return 'finished';
+    // Ahead of the timestamps, which only say what has happened: the reason is the one
+    // field that says nothing more will. A job carrying both a reason and a live grip is a
+    // bug in the runner, and reading it as abandoned shows that rather than hiding it
+    // behind a half-filled circle.
+    if (job.stopped_reason) return 'abandoned';
     if (job.started_at && !job.stopped_at) return 'running';
     if (job.started_at) return 'stopped';
     return 'queued';
+}
+
+/** The words for a stop reason. An unknown slug is shown as itself rather than hidden. */
+const STOP_REASONS: Record<string, string> = {
+    no_progress: 'the runner made no progress on it three slices running',
+    resume_limit: 'it was resumed too many times after the runner died on it',
+};
+
+export function describeStopReason(reason: string | null): string {
+    if (!reason) return '';
+    return STOP_REASONS[reason] ?? reason;
 }
 
 function segments(path: string): string[] {

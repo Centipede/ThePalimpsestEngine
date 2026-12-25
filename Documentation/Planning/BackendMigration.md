@@ -147,16 +147,83 @@ the transaction rather than the privilege, which reads as "the grant did not wor
 **Do not grant DDL.** No `CREATE`, no `ALTER`, no ownership. This role writes rows into tables the
 old Django owns and defines, and that asymmetry is the safety model of the whole phase.
 
+### Reaching that database from inside the container
+
+The old Postgres is published on the host; the API is in a container, so `localhost` is wrong by one
+network namespace. `docker-compose.yml` defines **`palimpsest-host`** as an alias for the host
+gateway on the `api` service, and `POSTGRES_HOST=palimpsest-host` then works on Linux and Docker
+Desktop alike.
+
+The alias is deliberately **not** named `host.docker.internal`, which is the usual cross-platform
+recipe. Docker Desktop injects that name itself, and its gateway address varies with Desktop's
+subnet; adding our own entry for it would put two `/etc/hosts` lines under one name whose values can
+disagree — a macOS-only bug, found by whoever is unluckiest. A distinct name shadows nothing, and an
+existing `postgres.env` on a Mac keeps working unchanged.
+
+The endpoint lives in `docker/env/postgres.production.env` (selected by `PALIMPSEST_ENV=production`),
+not in the base layer — see section 7 for why the layers are split by lifetime and audience.
+
+Three failures that look alike from the outside, when the host is Linux:
+
+| Symptom | Cause |
+|---|---|
+| `dbwait` exit 1 | no alias (DNS failure, reads as "nothing listening"), **or** the port published on `127.0.0.1` — unreachable from another namespace whatever the host and port say |
+| `dbwait` exit 2 | reached it, login refused: role, password, database name, or a `pg_hba.conf` line narrowed to a subnet that excludes the bridge's `172.x.x.x` |
+| `dbwait` exit 3 | connected and authenticated, cannot read — a missing `GRANT`, or the live schema is not what these models describe (risk 9) |
+
+Check `HostIp` with `docker inspect` before anything else. And note that publishing on `0.0.0.0`
+exposes the database to the LAN, with Docker's rules sitting ahead of the chains `ufw` manages — so
+`ufw deny` on that port commonly does nothing. Verify from another machine, not from the host.
+
 ### Phase B also requires freezing the old side
 
 Nothing here assumes the old Django stops writing — that is the point. But a **schema** change on
 the old side (a new NOT NULL column without a default on `testbooks_book`) would break inserts from
 the new Django. Freeze old-side migrations for the duration of phase B.
 
+### Changing the schema anyway — the procedure, decided December 2026
+
+The freeze is not absolute, and the `migrate` guard's own error message says what the exception
+looks like: *"If you genuinely need to change the schema, do it from the old project."* That is the
+route, and `BackgroundJob.stopped_reason` (§14) is the first thing to take it.
+
+**The old project applies the DDL; this repository mirrors it.** In that order, and the order is the
+whole of the risk:
+
+1. Add the field in the old project, `makemigrations`, `migrate`. It owns the schema, so its
+   migrations go on describing the production database — which is the invariant a hand-written
+   `ALTER TABLE` would quietly cost, and the reason that alternative was declined.
+2. Only then add the field and its migration here. Nothing about the guard changes: shared mode
+   still refuses to migrate, and the mirror exists so that a fresh own-mode database and a phase-C
+   restore describe the same table.
+
+> **A mirror that lands first breaks every read of that model.** Django names every field in its
+> `SELECT`, so a model declaring a column the table does not have raises `ProgrammingError` on the
+> simplest query — not on the new column, on all of them. Verified against production with
+> `stopped_reason`: 1551 job rows, and `BackgroundJob.objects.first()` raising *column
+> testbooks_backgroundjob.stopped_reason does not exist*. In a deployment that means
+> `active_background_task/` answers 500 and the section info pane goes dark. **Do not deploy the
+> mirror until the DDL is applied.**
+
+`manage.py vault_schema_check` is the gate between the two steps, and it already reports exactly
+this: *columns a model declares, absent from the table*. It is three read-only SELECTs against
+`information_schema`, so it is safe to run against production, and it exits non-zero while the pair
+is half-done.
+
+Nullable only, and still no NOT NULL without a default — the reason the freeze exists in the first
+place is unchanged by this door being opened.
+
 ### The end state
 
 Once the old Django is switched off for good, one `migrations.AlterModelTable` per model renames
 everything to `vault_*` in a single step with no data movement. Write it then, not before.
+
+**This project's migrations are squashed to a single initial migration before the final transfer**
+(decided December 2026). That is what makes phase C's "no code change at all" true: a restored
+production dump already holds every column these models describe, so a migration graph that replayed
+the history would try to add columns that are there. One initial migration describing the end state
+meets the restored schema as an equal. It also means the intermediate migrations here are
+disposable — a second reason schema work belongs in the old project while phase B lasts.
 
 ---
 
@@ -637,6 +704,13 @@ question. Postgres is published per the decision that the environment is safe.
 No rabbitmq, no flower, no celery. Nothing in the old code's request path ever dispatched a task —
 `grep` for `.delay(` / `apply_async` across the old apps returns **zero** hits. The worker only
 polled DB rows for background enrichment, which is not in this milestone.
+
+> **Amended, December 2026.** That paragraph is about what *this* compose file needs, and the second
+> sentence is about the old request path. Neither says the old stack had no celery, and it did: a
+> celery worker with a Beat schedule, in the old service repo's `tasks.py`, where Beat woke a
+> periodic task that polled the job table. The bookkeeping was always in the two tables, which is the
+> property §14 inherits. Read as "the old stack had no celery", this paragraph makes that design look
+> simpler than it was.
 
 ### Services
 
@@ -1293,3 +1367,249 @@ The cost is bounded and asserted: the full table of contents with the three stud
 queries**, 13 for the tree plus three prefetches for the book and three for the sections, and the
 test asserts 19 again on a book with three times the chapters. Serializing those keys without the
 view's prefetches is one query per section per kind, and a two-chapter fixture would not show it.
+
+---
+
+## 14. The runner
+
+Planned December 2026, not yet built. This section is the design and the reasoning; nothing in
+`Apps/Palimpsest` implements any of it yet, and the two `NEEDS_WORKER` routes in `vault/urls.py`
+still answer 501.
+
+### First, a correction to §7
+
+§7 says "No rabbitmq, no flower, no celery" about what *this* compose file needs, and that stands.
+The sentence after it — that nothing in the old code's request path dispatched a task, zero `.delay(`
+and `apply_async` hits — is also true, and it is **not** the same claim as "the old stack had no
+celery". It did: a celery worker with a Beat schedule, in `tasks.py` of the old service repo. Beat
+woke a periodic task that polled `testbooks_backgroundjob`; the request path never enqueued
+anything. Both halves matter, and reading the first as the second is what makes the old design look
+simpler than it was.
+
+So the bookkeeping was always in the two tables, and that is the property this migration inherits.
+
+### The queue is the job table, so there is nothing to dispatch
+
+Celery, and every framework shaped like it, solves *dispatch*: a request says "do this later" and a
+broker carries the message. Nothing here has ever dispatched. `BackgroundTask` / `BackgroundJob` is
+already durable, already inspectable in the admin, already survives a crash, and is already what
+`active_background_task/` reports from. A broker beside it would be a second place to ask what the
+system is doing, with the honest answer still only in the rows.
+
+Django 6.0, which this is pinned to, does ship `django.tasks` — but with backends meant for
+development and testing and **no worker**. Adopting it would mean writing the runner anyway, and
+gaining a dispatch API that this design does not use. The scheduler packages (`django-crontab`,
+`django-apscheduler`, `django-q2`) solve the half of the problem that the next heading removes.
+
+**Decision: a plain polling loop in a container of its own. No broker, no scheduler, no second image.**
+
+### No clock, so no overlap
+
+A scheduler fires on a clock whether or not the last firing finished, which is where "it ticks every
+20 seconds and a tick takes 90" comes from. A loop has no clock:
+
+```
+forever:
+    did_work = one_slice()
+    if not did_work:
+        sleep(IDLE_SECONDS)
+```
+
+While there is work it never sleeps, so nothing can stack up and there is no overlap to guard
+against. It sleeps only when idle — which is exactly the case where latency from pressing the
+button to seeing the job picked up matters, and exactly the case where there is nothing to collide
+with. The poll is one indexed query, so `IDLE_SECONDS = 20` is conservative and 5 would cost
+nothing.
+
+`LISTEN`/`NOTIFY` would make a new job start instantly rather than within one idle period. Not worth
+the connection handling for a button a human presses and then walks away from. Recorded so it is not
+rediscovered as an idea.
+
+### Slices, not "run the job to the end"
+
+The loop could take one job and run it to completion. It takes a slice instead, and all four
+reasons are already in the models:
+
+- `BackgroundTask.last_sliced_at` exists to round-robin fairly, so a long book does not starve an
+  identity scan.
+- A stop or a container restart lands between slices rather than mid-chapter.
+- The pyramid phase recomputes its itinerary from the live tree every tick by design — `PyramidWalk`
+  deliberately keeps no cursor, because the tree can change under a run.
+- `MAX_STEP_ATTEMPTS` bounds retries per step *per run*, which needs a tick to count against.
+
+And slices are what make the info pane show movement rather than a frozen pane for twenty minutes.
+
+### A process, not a thread
+
+Not a thread inside gunicorn. `service/gunicorn.conf.py` runs several workers and recycles them, so
+an in-process thread means N runners racing over one job table and a job dying mid-call on every
+recycle. A separate service in `docker-compose.yml`, from the same `palimpsest-api` image with a
+different `command:`, costs one stanza — and gives `docker compose stop runner` as the off switch,
+which is the control that matters when each slice spends money.
+
+```yaml
+  runner:
+    image: palimpsest-api        # same image, different command
+    command: ["python", "manage.py", "run_jobs"]
+    restart: unless-stopped
+    # env_file, extra_hosts and the ./server mount exactly as `api`
+    volumes:
+      - ./server:/app
+      - ./media:/srv/media
+      - runstate:/srv/run        # the heartbeat; see below
+```
+
+### Exactly one runner, and the trap in enforcing it
+
+Two runners over one job table would double every model call. `pg_try_advisory_lock(<key>)` at the
+top of the loop makes "exactly one" an assertion rather than a convention, free, with Postgres
+already there and no table of its own.
+
+> **A session-level advisory lock dies with its connection, silently.** Django reconnects
+> transparently, so a dropped connection leaves the loop running with no lock and no error anywhere.
+> Re-assert and verify the lock **every tick** — cheap — and exit when it is not held, rather than
+> taking it once at startup and trusting it for the life of the process.
+
+### Resilience: four failure modes, four different answers
+
+`restart: unless-stopped` only answers the first of them.
+
+**1. The process crashes.** Docker restarts it; the cursors are durable; the next tick resumes. This
+one is genuinely free, and it is the only one that is.
+
+**2. The process hangs.** A socket read with no timeout, a deadlock, an infinite loop inside a
+slice. Docker sees a container that is up and does nothing. Two parts:
+
+- *A slice deadline.* `signal.alarm(SLICE_BUDGET_SECONDS)` at the start of a slice, cancelled on
+  return. The loop is single-threaded and is the main thread, which is the only place `SIGALRM` can
+  be handled — it fits this design and would not fit a threaded one. A handler that raises
+  propagates out of a blocked syscall (PEP 475), so it reaches the network reads too. The raise
+  counts against `MAX_STEP_ATTEMPTS` like any other failure.
+- *A heartbeat.* One `write` of a timestamp per tick to `/srv/run/runner.heartbeat`, with the
+  container's own healthcheck reading its mtime.
+
+> **Docker does not restart an unhealthy container.** Only Swarm acts on a healthcheck. So the
+> healthcheck is for the human and for the API's report, and **the recovery is the process killing
+> itself**: if the loop finds its own heartbeat stale — which a wedged tick cannot write — it exits
+> non-zero and `restart: unless-stopped` does the rest. A watchdog that depends on the thing it
+> watches to act on its finding is not a watchdog.
+
+Mount `runstate` into `api` read-only, and `/api/health/` can report when the runner last ticked.
+That is the one place a person will look.
+
+**3. A slice that always raises.** Already solved: `MAX_STEP_ATTEMPTS = 3` skips the step for this
+run and leaves the manifest flag unset, so a later run picks it up again.
+
+**4. A slice that never raises and never progresses.** The expensive one, and the one the loop above
+makes *worse* than a hang: a slice that reports work done spins with no sleep, burning a model call
+per iteration for as long as nobody is watching. Nothing in the current code guards it.
+
+The guard is a **progress fingerprint**: a cheap tuple taken before and after each slice — phase,
+`len(remaining_facets)`, `len(remaining_blocks)`, `sum(pyramid_attempts.values())`. A slice that
+claims work with the fingerprint unchanged is a no-progress tick; after three consecutive ones on the
+same job, set `BackgroundJob.stopped_reason` — **not** `stopped_at`, which only means the slice was
+released; see "What the pane must be able to say" below — log why, and move on to the next job.
+
+> **The pyramid phase breaks a naive fingerprint.** A down step writes a digest and changes nothing
+> in the cursor — the itinerary shrinks in the live tree, which is exactly the design. So the
+> fingerprint must carry a term the pyramid moves: the identity of `PyramidWalk.for_root(...)
+> .report()["next_step"]`. Without it the watchdog stops the pyramid phase on its third step, every
+> time, and the symptom looks like a stuck job rather than a wrong watchdog.
+
+**5. A crash loop.** Job crashes the runner, Docker restarts, same job, same crash. Count resumes
+per job and stop a job that has been resumed more than three times. See the storage note below.
+
+**6. A spend ceiling.** The honest dead-man switch for the actual risk, which is money rather than
+time: a cap on model calls per hour, from the environment, enforced in the loop and logged when it
+bites. Held in process memory, which means a crash loop resets it — stated rather than solved, and
+the reason 5 is on this list.
+
+### The watchdog gets no new table
+
+**Except the one it got.** `stopped_reason` is a column, and §2 now records how a column is added
+during phase B: from the old project, which owns the schema, with a mirrored migration here. That
+route was opened deliberately and for this field; it is not a general licence, and everything below
+still holds for the rest of the watchdog's bookkeeping.
+
+Phase B blocks all DDL from *this* side, so until phase C **no model can be added for any of this**.
+That is not a restriction to work around; it shapes the design:
+
+- The heartbeat is a file on a volume, not a row. It wants no transaction, no migration and no
+  schema.
+- The resume count and the no-progress count go into the existing `gather_info_status` JSON, whose
+  real shape `BackgroundJob.JobGatherInfoStatus` already documents. Adding a key is not DDL.
+- Before writing an unknown key there, confirm the old worker's own pydantic model ignores extras
+  rather than rejecting them — pydantic v2 ignores by default, but the old model may set
+  `extra="forbid"`. It only matters if the old worker is ever booted against the shared database
+  again, which is reason enough to check once and write the answer here.
+
+### What the pane must be able to say — and the column that lets it
+
+**`stopped_at` does not mean "abandoned", and the sentence above that said to set it was wrong.**
+The frontend has carried the real meaning all along: `utils/backgroundJobs.ts` reads
+started-and-stopped as *"a thread picked the job up and released it again without finishing: more
+work remains, but nothing is running"*. Stopping is simply what releasing a slice does. So a job
+waiting for its next slice and a job the runner has given up on carry **the same two timestamps**,
+and no arrangement of them can tell the two apart.
+
+That makes the reason field load-bearing rather than decorative: it is not an annotation on a stop,
+it is the only way the state can be expressed at all.
+
+**Decided, December 2026: `BackgroundJob.stopped_reason`.** A nullable `CharField` with a slug
+vocabulary, null for every ordinary release and on every row the old worker left behind — so null
+reads as "nothing claims this job was given up on", which is also the honest answer for the old
+rows. Two values, because only two things stop a *job*: `no_progress` and `resume_limit`. A step
+that exhausts `MAX_STEP_ATTEMPTS` is skipped rather than fatal, and the slice deadline and the spend
+ceiling act on the process, not the job. Django does not enforce choices in the database, so adding
+a value later is a model-only change — which is the whole reason it is a slug and not an integer.
+
+The pane gains a fifth job state, `abandoned`, derived from the reason rather than from timestamps,
+with its own glyph and `describeStopReason()` to say the slug in words. An unknown slug is shown as
+itself: the server owns that vocabulary, and a reason the frontend has not heard of must still reach
+the screen.
+
+A key in the status JSON was the alternative, and it was declined. The runner is going to be the only
+writer of that JSON, and burying a durable fact about a job inside the cursor it walks confuses the
+record with the bookmark.
+
+### Build order
+
+1. **The start endpoints.** `start_gather_info` and `start_essentials_pyramid`: turn the posted
+   `GatherOptions` into a task with its `needs` and `estimated_phases` and fan out one job per
+   section. Writes rows nothing reads yet, which is harmless and fully testable without a model.
+   This is also where the old worker can be booted **once, deliberately**, against a scratch task, to
+   watch the new API report a real job through `active_background_task/` — validating the reporting
+   half against known-good writes before any new code writes a row. The only test the new code
+   cannot give itself.
+2. **The loop**, with the watchdogs above and a slice function that does nothing but log. Proves
+   the lock, the heartbeat, the restart behaviour and the fairness, with nothing at stake.
+3. **The phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
+   a section whose blocks are summarised but not clustered reports exactly that.
+
+Before step 3 there is a decision §5 forces: `vault/tools/` holds pure logic and **imports no model
+client**, and `study/tools/answering.py` cannot be imported from `vault` — the dependency arrow
+points the other way. So the generating half needs either a shared answering module below both apps
+or a new `vault` package that is allowed a client, with `tools/` kept clean. Not settled here.
+
+### A note on the two reason strings
+
+`NEEDS_MODEL` and `NEEDS_WORKER` in `vault/urls.py` describe what a feature needs at *runtime* —
+accurate for the person pressing the button, and misleading as a to-do list: both families also need
+generating code that does not exist. Compare the study six, where the 501 is raised at runtime by
+`ProviderUnavailable` and a key genuinely is the whole of what is missing. Amend the strings as each
+library route gains its implementation, so that a 501 from `vault` keeps meaning "not built" and
+never comes to mean "no key".
+
+### Verification
+
+- [ ] Two runners started at once: the second exits, naming the lock.
+- [ ] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and
+      no record is written twice.
+- [ ] A slice stubbed to sleep past `SLICE_BUDGET_SECONDS`: the alarm fires, the attempt is counted,
+      the loop continues.
+- [ ] A slice stubbed to return "did work" and change nothing: the job is stopped after three ticks,
+      not spun on.
+- [ ] A pyramid run of at least three steps: **not** stopped by the previous guard.
+- [ ] The connection dropped under the runner (restart the database in `own` mode): the loop exits
+      rather than continuing unlocked.
+- [ ] Idle for a minute: one heartbeat per `IDLE_SECONDS`, no queries beyond the poll, no model calls.

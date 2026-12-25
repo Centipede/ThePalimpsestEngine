@@ -231,29 +231,65 @@ This is the transitional phase: both Djangos live on one database. **Read
 section 2 of the migration document first** — it is the only genuinely dangerous
 part of this work.
 
-In short: set `PALIMPSEST_DB_MODE=shared` in `docker/env/django.env` and point
-`docker/env/postgres.env` at the production database, using a **`SELECT`-only
-role** for the first pass. Then bring the stack up *without* `--profile own-db`,
-so no local Postgres starts at all.
+In short: set `PALIMPSEST_DB_MODE=shared` in the django layer, point the
+**production postgres layer** at that database using a **`SELECT`-only role**
+for the first pass, and bring the stack up *without* `--profile own-db`, so no
+local Postgres starts at all.
 
-The API runs inside Docker, so `localhost` is the API container, not your Mac.
-When the other stack publishes PostgreSQL on the Mac, use Docker Desktop's host
-gateway name and that published port. For example, with a database published on
-port `20302`, set these in `docker/env/postgres.env`:
+The endpoint goes in `docker/env/postgres.production.env`, not in the base
+`postgres.env`. The base describes the own-database stack and is the file that
+gets copied, diffed against its example and pasted into an issue; the shared
+endpoint is a property of a deployment, so it belongs in the layer that only a
+deployment reads:
+
+```sh
+cp docker/env/postgres.production.env.example docker/env/postgres.production.env
+```
+
+Then set `PALIMPSEST_ENV=production` in the root `.env`, which is what selects
+it. One variable, and reverting is that one line.
 
 ```dotenv
-POSTGRES_HOST=host.docker.internal
+# docker/env/postgres.production.env
+POSTGRES_HOST=palimpsest-host
 POSTGRES_PORT=20302
 ```
 
-The root `Apps/Palimpsest/.env` is read only for Compose interpolation (ports,
-build settings, and similar); it is not passed into the API container. Put the
-database endpoint in `docker/env/postgres.env` instead.
+`palimpsest-host` is an alias `docker-compose.yml` defines for the host gateway,
+and it works on Linux and Docker Desktop alike. The API runs inside Docker, so
+`localhost` is the API container, not the host — and **on Linux there is
+otherwise no name for the host at all**: `host.docker.internal` is something
+Docker Desktop injects, and a native daemon does not. Without the alias,
+`dbwait` exits **1** on a DNS failure, which reads like "nothing is listening"
+even though Postgres is up and reachable. On macOS and Windows, Desktop's
+`host.docker.internal` still works too; the alias exists so that one file suits
+every machine.
 
-`POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD` must then name the role
-and database on **that** server. The phase-A defaults (`palimpsest`/`palimpsest`)
-are local-only and will be refused there, so all three usually change together,
-not just the password.
+Two things to check when the host is Linux, neither of which applies on Docker
+Desktop:
+
+* **How the old Postgres publishes its port.** `docker inspect` it and read
+  `HostIp`. `0.0.0.0` is reachable through the gateway; `127.0.0.1` is not
+  reachable from another container's network namespace at all, however correct
+  the host and port look.
+* **That `0.0.0.0` also means the LAN, and the host firewall probably is not
+  stopping it.** Docker's publish rules sit ahead of the chains `ufw` manages,
+  so `ufw deny 20302` commonly does nothing to a published container port. Test
+  from another machine, not from the host.
+
+`pg_hba.conf` on the old side sees a bridge address (`172.x.x.x`), not
+`127.0.0.1`. The official image's default `host all all all scram-sha-256`
+covers that; a line narrowed to one subnet gives `dbwait` exit **2**.
+
+The root `Apps/Palimpsest/.env` is read only for Compose interpolation (ports,
+`PALIMPSEST_ENV`, build settings); it is not passed into the API container. The
+database endpoint goes in the postgres layer, never there.
+
+`POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD` must name the role and
+database on **that** server. The phase-A defaults (`palimpsest`/`palimpsest`)
+are local-only and will be refused there, so all three change together, not just
+the password. The password itself belongs one layer further up, in
+`docker/env/postgres.secrets.env`, which wins over the production layer.
 
 Check that before bringing the stack up. The probe the entrypoint runs is also
 a command, and it reports the server's own words:
