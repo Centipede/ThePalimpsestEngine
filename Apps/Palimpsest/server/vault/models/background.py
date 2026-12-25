@@ -11,6 +11,12 @@ is working through, so this Django has to be able to read them; and
 `active_background_task/` is a read-only endpoint the frontend polls, which must
 report what is actually happening rather than silence.
 
+One field here is ahead of that: `BackgroundJob.stopped_reason` is written by a
+runner this backend does not have yet. It is here early on purpose -- it is a
+column, and a column during phase B has to be added from the old project and
+mirrored here (see BackendMigration.md section 2), which is not something to be
+doing on the evening the watchdog that needs it is written.
+
 The pydantic classes beside each model document the JSON columns' real shapes.
 Nothing validates against them on the way in -- the running worker writes those
 columns and uses `None` in places a strict model would reject -- so they are for
@@ -200,6 +206,23 @@ class BackgroundJob(models.Model):
 
         remaining_context_ids: Optional[List[int]] = None
 
+    class StopReason(models.TextChoices):
+        """
+        Why the runner will not pick this job up again.
+
+        Two values, because only two things stop a *job*. A step that exhausts
+        MAX_STEP_ATTEMPTS is skipped so the rest of the subtree can still be
+        done, and the slice deadline and the spend ceiling act on the process,
+        not on the job -- none of those three belongs here.
+
+        Django does not enforce choices in the database, so adding a value later
+        is a model-only change and needs no migration. That is the whole reason
+        this is a slug rather than an integer code.
+        """
+
+        NO_PROGRESS = "no_progress", "No progress"
+        RESUME_LIMIT = "resume_limit", "Resumed too often"
+
     of_task = models.ForeignKey(
         BackgroundTask, on_delete=models.CASCADE, related_name="jobs"
     )
@@ -223,6 +246,28 @@ class BackgroundJob(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     stopped_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+
+    # Set only when the runner has given up on this job, and NULL every other
+    # time -- which makes it the only way to tell an abandoned job from an
+    # ordinary one.
+    #
+    # `stopped_at` does not mean "abandoned". It is the thread's grip: started
+    # and not stopped means a thread holds the job right now, and stopping is
+    # what releasing a slice does. A job between slices and a job nothing will
+    # ever return to carry exactly the same pair of timestamps, so without this
+    # column the difference cannot be expressed at all -- let alone shown to the
+    # person looking at the pane.
+    #
+    # Rows the old worker left behind predate the column and are NULL, so NULL
+    # also covers "stopped before anything recorded why". From here those two
+    # are the same answer: nothing claims this job was given up on.
+    stopped_reason = models.CharField(
+        max_length=32,
+        choices=StopReason.choices,
+        null=True,
+        blank=True,
+        help_text="Why the runner gave up on this job. Null: it did not.",
+    )
 
     class Meta:
         db_table = "testbooks_backgroundjob"

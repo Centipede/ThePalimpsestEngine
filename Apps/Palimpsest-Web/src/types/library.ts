@@ -135,11 +135,13 @@ export interface ContentEmphasis {
 }
 
 export interface BackgroundJobStatus {
+  // The six the runner dispatches on, in its own order. `section_digest_essentials` was
+  // listed here and exists nowhere; `section_find_facets` was live and missing.
   phase:
     | 'blocks_summarize'
     | 'blocks_find_facets'
     | 'section_cluster_findings'
-    | 'section_digest_essentials'
+    | 'section_find_facets'
     | 'section_essentials'
     | 'section_essentials_pyramid';
   // Null until the phase has something left to do, so always guard before reading .length.
@@ -153,6 +155,16 @@ export interface BackgroundJobStatus {
   pyramid_attempts?: Record<string, number>;
 }
 
+/**
+ * Why the runner gave up on a job. Null for every ordinary release and on every row the
+ * old worker left behind.
+ *
+ * Typed as a union plus string because the vocabulary is the server's to extend - the
+ * column has no database constraint - and an unknown slug must still arrive and be
+ * shown rather than narrowed away. describeStopReason() is what turns one into words.
+ */
+export type JobStopReason = 'no_progress' | 'resume_limit' | (string & {});
+
 export interface BackgroundJob {
   id: number;
   in_section: string;
@@ -161,6 +173,9 @@ export interface BackgroundJob {
   started_at: string | null;
   stopped_at: string | null;
   finished_at: string | null;
+  // Stopping is what releasing a slice does, so stopped_at alone cannot say whether anything
+  // will come back to this job. This is what does: set only when the runner has given up.
+  stopped_reason: JobStopReason | null;
   gather_info_status: BackgroundJobStatus;
 }
 

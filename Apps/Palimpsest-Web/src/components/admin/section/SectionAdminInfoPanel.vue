@@ -66,6 +66,12 @@
                 <div class="job-detail__row"><span class="job-detail__key">section</span><span class="job-detail__val">{{ row.job.in_section }}</span></div>
                 <div class="job-detail__row"><span class="job-detail__key">started</span><span class="job-detail__val">{{ formatStamp(row.job.started_at) }}</span></div>
                 <div class="job-detail__row"><span class="job-detail__key">stopped</span><span class="job-detail__val">{{ formatStamp(row.job.stopped_at) }}</span></div>
+                <!-- Only when there is one: a job released between slices has no reason,
+                     and an empty row would read as one that failed to load. -->
+                <div v-if="row.job.stopped_reason" class="job-detail__row">
+                  <span class="job-detail__key">gave up</span>
+                  <span class="job-detail__val job-detail__val--gave-up">{{ describeStopReason(row.job.stopped_reason) }}</span>
+                </div>
                 <div class="job-detail__row"><span class="job-detail__key">finished</span><span class="job-detail__val">{{ formatStamp(row.job.finished_at) }}</span></div>
               </div>
               <pre class="job-detail__json">{{ JSON.stringify(row.job, null, 2) }}</pre>
@@ -266,7 +272,7 @@ import FindingContextInfo from '../info/FindingContextInfo.vue';
 import FindingOccurrenceInfo from '../info/FindingOccurrenceInfo.vue';
 import { useFacetsStore } from '../../../stores/facets.ts';
 import { useFacetExpectations } from '../../../composables/useFacetExpectations.ts';
-import { buildJobRows, jobGlyph, taskRootPath, type JobRow } from '../../../utils/backgroundJobs';
+import { buildJobRows, describeStopReason, jobGlyph, taskRootPath, type JobRow } from '../../../utils/backgroundJobs';
 
 /**
  * The left-hand admin pane for a section: what the backend is currently doing to it
@@ -360,6 +366,7 @@ function jobStateTooltip(row: JobRow): string {
   switch (row.state) {
     case 'running': return `Processing since ${formatStamp(row.job.started_at)}`;
     case 'stopped': return `Started ${formatStamp(row.job.started_at)}, stopped ${formatStamp(row.job.stopped_at)}`;
+    case 'abandoned': return `Given up on ${formatStamp(row.job.stopped_at)}: ${describeStopReason(row.job.stopped_reason)}`;
     case 'finished': return `Finished ${formatStamp(row.job.finished_at)}`;
     default: return 'Queued: no thread has picked it up yet';
   }
@@ -370,7 +377,7 @@ const PHASE_ABBREV: Record<string, string> = {
   blocks_summarize: 'BS',
   blocks_find_facets: 'BF',
   section_cluster_findings: 'SC',
-  section_digest_essentials: 'SD',
+  section_find_facets: 'SF',
   section_essentials: 'SE',
   section_essentials_pyramid: 'SP',
 };
@@ -652,6 +659,36 @@ defineExpose({ refreshTask: fetchActiveBackgroundTask });
 
 [data-theme="dark"] .job-row--finished .job-row__glyph {
   color: var(--sl-color-success-400);
+}
+
+/* Danger rather than neutral: a job nothing will come back to is the one row in this
+   list that wants finding, and it sits among rows that look exactly like it. */
+.job-row--abandoned,
+.job-row--abandoned .job-row__phase,
+.job-row--abandoned .job-row__blocks {
+  color: var(--sl-color-danger-700);
+}
+
+.job-row--abandoned .job-row__glyph {
+  color: var(--sl-color-danger-600);
+}
+
+[data-theme="dark"] .job-row--abandoned,
+[data-theme="dark"] .job-row--abandoned .job-row__phase,
+[data-theme="dark"] .job-row--abandoned .job-row__blocks {
+  color: var(--sl-color-danger-300);
+}
+
+[data-theme="dark"] .job-row--abandoned .job-row__glyph {
+  color: var(--sl-color-danger-400);
+}
+
+.job-detail__val--gave-up {
+  color: var(--sl-color-danger-700);
+}
+
+[data-theme="dark"] .job-detail__val--gave-up {
+  color: var(--sl-color-danger-300);
 }
 
 @keyframes job-glyph-pulse {

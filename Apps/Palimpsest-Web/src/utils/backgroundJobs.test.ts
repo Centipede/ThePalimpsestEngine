@@ -1,11 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { ROOT_LABEL, buildJobRows, jobGlyph, jobState, taskRootPath } from './backgroundJobs';
+import { ROOT_LABEL, buildJobRows, describeStopReason, jobGlyph, jobState, taskRootPath } from './backgroundJobs';
 import type { BackgroundJob } from '../types/library';
 
 interface JobStamps {
     started?: string | null;
     stopped?: string | null;
     finished?: string | null;
+    reason?: string | null;
 }
 
 function job(id: number, inSection: string, stamps: JobStamps = {}): BackgroundJob {
@@ -15,6 +16,7 @@ function job(id: number, inSection: string, stamps: JobStamps = {}): BackgroundJ
         started_at: stamps.started ?? null,
         stopped_at: stamps.stopped ?? null,
         finished_at: stamps.finished ?? null,
+        stopped_reason: stamps.reason ?? null,
         gather_info_status: {
             phase: 'blocks_summarize',
             remaining_blocks: null,
@@ -60,19 +62,49 @@ describe('jobState', () => {
         expect(jobState(job(1, 'a', { started: 'T1', stopped: 'T2' }))).toBe('stopped');
     });
 
+    // The whole reason the column exists: these two differ in nothing a timestamp records.
+    it('separates a job between slices from one the runner gave up on', () => {
+        const between = job(1, 'a', { started: 'T1', stopped: 'T2' });
+        const given_up = job(2, 'a', { started: 'T1', stopped: 'T2', reason: 'no_progress' });
+        expect(jobState(between)).toBe('stopped');
+        expect(jobState(given_up)).toBe('abandoned');
+    });
+
+    it('reads a reason with a live grip as abandoned, so the runner bug is visible', () => {
+        expect(jobState(job(1, 'a', { started: 'T1', reason: 'resume_limit' }))).toBe('abandoned');
+    });
+
     it('is finished when finished_at is set, whatever the start/stop pair says', () => {
         expect(jobState(job(1, 'a', { started: 'T1', finished: 'T3' }))).toBe('finished');
         expect(jobState(job(1, 'a', { started: 'T1', stopped: 'T2', finished: 'T3' }))).toBe('finished');
         expect(jobState(job(1, 'a', { finished: 'T3' }))).toBe('finished');
+        expect(jobState(job(1, 'a', { finished: 'T3', reason: 'no_progress' }))).toBe('finished');
     });
 });
 
 describe('jobGlyph', () => {
     it('gives one distinct character per state', () => {
-        const glyphs = (['queued', 'running', 'stopped', 'finished'] as const).map(jobGlyph);
-        expect(glyphs).toEqual(['◌', '◐', '●', '✔']);
-        expect(new Set(glyphs).size).toBe(4);
+        const glyphs = (['queued', 'running', 'stopped', 'abandoned', 'finished'] as const).map(jobGlyph);
+        expect(glyphs).toEqual(['◌', '◐', '●', '⊘', '✔']);
+        expect(new Set(glyphs).size).toBe(5);
         expect(glyphs.every((g) => [...g].length === 1)).toBe(true);
+    });
+});
+
+describe('describeStopReason', () => {
+    it('says the known reasons in words', () => {
+        expect(describeStopReason('no_progress')).toContain('no progress');
+        expect(describeStopReason('resume_limit')).toContain('resumed too many times');
+    });
+
+    // The column has no database constraint, so the server's vocabulary can grow without
+    // this file hearing about it. An unknown slug must still reach the screen.
+    it('shows an unknown slug as itself', () => {
+        expect(describeStopReason('something_new')).toBe('something_new');
+    });
+
+    it('is empty for no reason at all', () => {
+        expect(describeStopReason(null)).toBe('');
     });
 });
 
