@@ -104,6 +104,9 @@ services:
       - django_static:/srv/django-static
       - ./media:/srv/media
       - ./seed:/srv/seed:ro
+      # Read-only, so /api/health/ can report when the runner last ticked
+      # without any chance of becoming a second writer of the heartbeat.
+      - runstate:/srv/run:ro
     ports:
       - "${API_PORT:-20401}:8000"
     healthcheck:
@@ -112,6 +115,65 @@ services:
       timeout: 5s
       retries: 12
       start_period: 40s
+
+  # The background runner: the SAME image as api, a different command.
+  #
+  # Not a thread inside gunicorn. service/gunicorn.conf.py runs several workers
+  # and recycles them, so an in-process thread would mean N runners racing over
+  # one job table and a job dying mid-call on every recycle. A service of its own
+  # costs this stanza and gives `docker compose stop runner` as the off switch --
+  # the control that matters when each slice spends money.
+  #
+  # No `build:` and no second image: `image: palimpsest-api` reuses what the api
+  # service builds. `docker compose up` builds it once.
+  runner:
+    image: palimpsest-api
+    restart: unless-stopped
+    command: ["python", "manage.py", "run_jobs"]
+    # Skips migrate and collectstatic in the shared entrypoint; see docker/entrypoint.sh.
+    environment:
+      PALIMPSEST_ROLE: runner
+    extra_hosts:
+      - "palimpsest-host:host-gateway"
+    env_file:
+      # Exactly the api's layers, in the api's order. The runner reads the same
+      # database and the same provider keys; a divergence here would be a second
+      # place to configure one stack.
+      - docker/env/postgres.env
+      - path: docker/env/postgres.${PALIMPSEST_ENV:-development}.env
+        required: false
+      - path: docker/env/postgres.secrets.env
+        required: false
+      - path: docker/env/postgres.local.env
+        required: false
+      - docker/env/django.env
+      - path: docker/env/django.${PALIMPSEST_ENV:-development}.env
+        required: false
+      - path: docker/env/django.secrets.env
+        required: false
+      - path: docker/env/django.local.env
+        required: false
+    volumes:
+      - ./server:/app
+      - ./media:/srv/media
+      - ./seed:/srv/seed:ro
+      # The heartbeat. Shared with api read-only, so /api/health/ can say when
+      # the runner last ticked.
+      - runstate:/srv/run
+    # Long enough for the loop to finish the slice it is in and release the lock.
+    # The default 10s would turn an orderly stop into a SIGKILL mid-call; the
+    # loop's SIGTERM handler is what uses this time.
+    stop_grace_period: 90s
+    # Docker does NOT restart an unhealthy container -- only Swarm acts on a
+    # healthcheck. So this is for the human and for `docker compose ps`; the
+    # recovery is the loop exiting when it finds its own heartbeat stale, and
+    # restart: unless-stopped doing the rest.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/srv/run/runner.heartbeat') < 900 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
 
   # No env_file here, deliberately. nginx renders its config through envsubst,
   # so anything in this service's environment is a candidate for appearing in a
@@ -148,3 +210,7 @@ services:
 volumes:
   pgdata:
   django_static:
+  # One file: the runner's heartbeat. A volume rather than a bind mount because
+  # nothing outside the stack has any business reading it, and because a bind
+  # mount would put a file that changes every 20 seconds inside the repository.
+  runstate:

@@ -47,25 +47,25 @@ router.register(
     r"finding-candidate", views.FindingCandidateViewSet, basename="finding-candidate"
 )
 
-# --- the routes that need a model or a worker -------------------------------
+# --- the routes that still need a model -------------------------------------
 #
 # Spelled out one by one, with a reason each, rather than left to the catch-all:
-# every one of these is a button in the staff UI.
+# both of these are buttons in the staff UI.
+#
+# **There used to be three reasons here, and two of them are gone.** NEEDS_WORKER
+# and NEEDS_SCAN described routes that only had to write a row and leave it for a
+# background process -- and the runner is that process, so those four routes are
+# implemented now (two section buttons, two identity ones) and answer for real.
+# Section 14 of the migration document asks for exactly this: amend the strings
+# as each route gains its implementation, so that a 501 from `vault` keeps
+# meaning "not built" and never comes to mean "no key".
+#
+# What is left needs a model IN THE REQUEST. Both of these generate records and
+# hand them straight back, with nothing to queue and nobody to queue it for.
 
-NEEDS_WORKER = (
-    "This needs the background worker, which is not part of this backend yet. "
-    "The work it would queue is a run of language-model calls over the "
-    "section; nothing here can make them."
-)
 NEEDS_MODEL = (
     "This needs a language model, which is not part of this backend yet. "
     "The records it would write are generated, not derived."
-)
-NEEDS_SCAN = (
-    "This needs the background identity scan, which is not part of this "
-    "backend yet. The identities and groups already found are all readable, and "
-    "the proposals the old server made can still be decided -- it is only new "
-    "scanning that is unavailable."
 )
 
 not_migrated = [
@@ -75,33 +75,11 @@ not_migrated = [
         NotMigratedReasonView.as_view(reason=NEEDS_MODEL),
         name="facet-query-populate",
     ),
-    # The two section maintenance buttons that start work.
-    path(
-        "book/<slug:bookmn>/section/<str:secpf>/maintenance/job/start_gather_info",
-        NotMigratedReasonView.as_view(reason=NEEDS_WORKER),
-        name="section-start-gather-info",
-    ),
-    path(
-        "book/<slug:bookmn>/section/<str:secpf>/maintenance/job/start_essentials_pyramid",
-        NotMigratedReasonView.as_view(reason=NEEDS_WORKER),
-        name="section-start-essentials-pyramid",
-    ),
     # The per-block one, which the old server ran synchronously in the request.
     path(
         "book/<slug:bookmn>/section/<str:secpf>/content/<str:blockpi>/maintenance/job/run_gather_info",
         NotMigratedReasonView.as_view(reason=NEEDS_MODEL),
         name="content-run-gather-info",
-    ),
-    # The identity work area's two write buttons.
-    path(
-        "found-identity/<int:pk>/start_scan/",
-        NotMigratedReasonView.as_view(reason=NEEDS_SCAN),
-        name="found-identity-start-scan",
-    ),
-    path(
-        "found-identity/<int:pk>/rebuild_dossier/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL),
-        name="found-identity-rebuild-dossier",
     ),
 ]
 
@@ -153,6 +131,18 @@ book_and_section = [
         f"{SECTION}/maintenance/remove_records",
         views.SectionRemoveRecordsView.as_view(),
         name="section-remove-records",
+    ),
+    # The two buttons that start background work. No trailing slash: these are
+    # the paths the Vue app sends, and the proxy rewrites only the prefix.
+    path(
+        f"{SECTION}/maintenance/job/start_gather_info",
+        views.SectionStartGatherInfoView.as_view(),
+        name="section-start-gather-info",
+    ),
+    path(
+        f"{SECTION}/maintenance/job/start_essentials_pyramid",
+        views.SectionStartEssentialsPyramidView.as_view(),
+        name="section-start-essentials-pyramid",
     ),
     path(
         f"{SECTION}/content/<str:blockpi>/finding-occurrence/",

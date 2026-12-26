@@ -22,14 +22,21 @@ from django.db.models import (
     Subquery,
 )
 from django.db.models.functions import Coalesce
+from django.shortcuts import get_object_or_404
 from rest_framework.decorators import action
+from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
-from vault.models import FindingCandidate, FindingContext, FoundIdentity
+from vault.models import FindingCandidate, FindingContext, FoundIdentity, LSSection
 from vault.pagination import OptInLimitOffsetPagination
-from vault.serializers import FoundIdentityRowSerializer, FoundIdentitySerializer
+from vault.serializers import (
+    FoundIdentityRowSerializer,
+    FoundIdentitySerializer,
+    InSectionSerializer,
+)
 from vault.tools.decisions import found_in_tree_for_identity, match_status_for_identity
+from vault.tools.scanning import request_dossier_rebuild, start_identity_scan
 from vault.views.filters import filter_queryset_by_facet
 
 
@@ -235,3 +242,85 @@ class FoundIdentityViewSet(ModelViewSet):
         authenticated user, like the section payload it mirrors.
         """
         return Response(found_in_tree_for_identity(self.get_object()))
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAdminUser])
+    def start_scan(self, request, pk=None):
+        """
+        POST {"seed_section_id": 412, "force": false} -- both optional.
+
+        Wakes the background hunt for the other chapters: creates or re-seeds the
+        one match-identity task for this identity and leaves it for the runner.
+        Nothing is scanned in the request, and no model is called here.
+
+        Without a seed, the identity's most recently touched linked chapter is
+        used. `link_identity` knows where the user was reading; a curator
+        pressing a button in the work area does not.
+        """
+        identity = self.get_object()
+        seed_section = None
+        if request.data.get("seed_section_id"):
+            seed_section = get_object_or_404(
+                LSSection, pk=request.data["seed_section_id"]
+            )
+
+        result, error = start_identity_scan(
+            identity,
+            seed_section=seed_section,
+            force=bool(request.data.get("force")),
+        )
+        if error:
+            return Response({"error": error}, status=400)
+
+        status_result, _ = match_status_for_identity(identity)
+        return Response(
+            {
+                "status": "success",
+                "task_id": result["task"].pk,
+                "phase": result["phase"],
+                "seed_section": InSectionSerializer(result["seed_section"]).data,
+                "match_status": status_result,
+            }
+        )
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAdminUser])
+    def rebuild_dossier(self, request, pk=None):
+        """
+        POST -> queues the rebuild for the runner and returns at once.
+
+        The dossier is two summarizations over up to 40k characters of article
+        text, so it belongs on the runner, not in a request. This sets the task's
+        phase, which also un-dormants it.
+
+        The old server took {"inline": true} and did the work in the request. It
+        is refused here with 501 rather than silently ignored: there is no model
+        client in this backend to run it with, and a staff user who asked for the
+        blocking path deserves to be told it is gone rather than to watch a
+        queued answer and wonder why nothing happened.
+        """
+        if request.data.get("inline"):
+            return Response(
+                {
+                    "error": (
+                        "inline=true built the dossier in the request on the old "
+                        "server. This backend has no model client, so there is "
+                        "nothing to build it with; the runner is what does this "
+                        "now. Post without inline to queue it."
+                    )
+                },
+                status=501,
+            )
+
+        identity = self.get_object()
+        result, error = request_dossier_rebuild(identity)
+        if error:
+            return Response({"error": error}, status=400)
+
+        status_result, _ = match_status_for_identity(identity)
+        return Response(
+            {
+                "status": "success",
+                "mode": result["mode"],
+                "task_id": result["task"].pk,
+                "match_status": status_result,
+            }
+        )

@@ -162,6 +162,20 @@ class BackgroundTask(models.Model):
             return None
         return self.TaskMatchIdentity.model_validate(self.match_identity)
 
+    def set_match_identity_obj(self, obj):
+        # mode='json' because the payload is destined for a JSONField, which
+        # cannot store a datetime or an enum -- and the gather-info payload next
+        # door carries one, so the habit is worth keeping on both.
+        self.match_identity = obj.model_dump(mode="json")
+
+    def get_gather_info_obj(self):
+        if not self.gather_info:
+            return None
+        return self.TaskGatherInfo.model_validate(self.gather_info)
+
+    def set_gather_info_obj(self, obj):
+        self.gather_info = obj.model_dump(mode="json")
+
 
 class BackgroundJob(models.Model):
     """One slice of a task, almost always scoped to a single section."""

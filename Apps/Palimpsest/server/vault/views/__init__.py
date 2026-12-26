@@ -30,6 +30,8 @@ from vault.views.maintenance import (
     SectionActiveBackgroundTaskView,
     SectionEssentialsPyramidStatusView,
     SectionRemoveRecordsView,
+    SectionStartEssentialsPyramidView,
+    SectionStartGatherInfoView,
 )
 from vault.views.search import SearchCorpusView
 from vault.views.structure import (
@@ -60,5 +62,7 @@ __all__ = [
     "SectionBatchView",
     "SectionEssentialsPyramidStatusView",
     "SectionRemoveRecordsView",
+    "SectionStartEssentialsPyramidView",
+    "SectionStartGatherInfoView",
     "TopicViewSet",
 ]

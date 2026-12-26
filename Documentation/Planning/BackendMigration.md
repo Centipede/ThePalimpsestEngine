@@ -739,6 +739,12 @@ file at all, and this stops an unused empty Postgres sitting there during the tr
 **`web`** — `nginx:1.27-alpine`; mounts the config and snippets read-only, `../Palimpsest/static:/srv/static:ro`,
 `./web:/srv/shell:ro`, the django-static volume read-only, and `./media:/srv/media:ro`.
 
+**`runner`** — added December 2026, and the one service with no image of its own: it reuses
+`palimpsest-api` with `command: ["python", "manage.py", "run_jobs"]` and
+`PALIMPSEST_ROLE: runner`, which makes the shared entrypoint skip `migrate` and `collectstatic`.
+Same `env_file` layers and `extra_hosts` as `api`, plus the `runstate` volume for the heartbeat,
+which `api` mounts read-only. See §14, where all of it is reasoned about.
+
 Give built services explicit `image:` names, so nothing depends on the compose project directory name
 the way the old stack's worker service did (it relied on an implicitly-named image tag with
 `pull_policy: never`).
@@ -749,6 +755,12 @@ the way the old stack's worker service did (it relied on an implicitly-named ima
 ### Entrypoint
 
 The old stack had none — it installed `netcat-openbsd` as if one were planned, then never wrote it.
+
+**Two roles since December 2026.** The runner container runs this same image, and must take the
+database wait and nothing after it: two containers running `migrate` means two concurrent migrates
+on a cold start, and `collectstatic --clear` would wipe the volume nginx is serving from. A guard on
+`PALIMPSEST_ROLE` (default `api`) does it, so the api's path through the file is unchanged and the
+boot sequence does not exist in two files to drift apart.
 
 ```sh
 #!/bin/sh
@@ -1372,9 +1384,17 @@ view's prefetches is one query per section per kind, and a two-chapter fixture w
 
 ## 14. The runner
 
-Planned December 2026, not yet built. This section is the design and the reasoning; nothing in
-`Apps/Palimpsest` implements any of it yet, and the two `NEEDS_WORKER` routes in `vault/urls.py`
-still answer 501.
+Planned December 2026. **Steps 1 to 4 of the build order below were built the same month**, and
+this section has been amended where the design met the code rather than rewritten afterwards: the
+loop, its watchdogs and its container are in `Apps/Palimpsest/server/service/runner/`, and the four
+routes that only had to write a row and leave it for a background process now do exactly that. What
+is still missing is the generating half — the phases and the identity tools — which is step 5
+onwards and which needs the model-client decision at the end of the build order.
+
+Each heading below says, where it matters, what the design said and what building it changed. Two
+things changed enough to be worth reading before the surrounding prose: the progress fingerprint is
+**per goal** rather than one tuple (failure mode 4), and a slice has **three outcomes** rather than
+two, because the identity scan deliberately consumes nothing on some ticks (the same heading).
 
 ### First, a correction to §7
 
@@ -1387,6 +1407,26 @@ anything. Both halves matter, and reading the first as the second is what makes 
 simpler than it was.
 
 So the bookkeeping was always in the two tables, and that is the property this migration inherits.
+
+**And it was four periodic tasks, not one.** `run_gather_info_record_jobs` is the one this section
+was written around, but `testbooks/tasks.py` also had `run_match_identity_jobs` and
+`run_translation_jobs`, and `teststudy/tasks.py` had `check_for_background_queries`. Of those:
+
+  * **Identity scanning is a live second tenant**, and the design below had to grow for it. It is
+    the best fit of the four — it was *already* a bounded slice round-robined on `last_sliced_at`,
+    which "Slices, not run the job to the end" cites as its own precedent — but it is also where
+    both of this section's corrections come from.
+  * **The study background queries are retired.** `study/models/__init__.py` records
+    `BackgroundQueryAgent`, `BQAAttachedAgent` and `BackgroundQueryJob` as not migrated, so there
+    is nothing for a fourth slice source to poll.
+  * **Translation is out of scope**, and not merely unbuilt: there is no `libre` module in this
+    backend, no frontend button, and `run_translation_jobs` was not a slice at all — it translated
+    a whole section to completion with no cursor, which the slice deadline would kill mid-section
+    with nothing to resume from. The `TRANSLATE` goal exists in the model; if it is ever wanted,
+    it needs cutting into slices first, not a runner change.
+
+The priority between them was implicit in the old stack and is explicit here — see "Priority, and
+the yielding that Beat gave for free" below.
 
 ### The queue is the job table, so there is nothing to dispatch
 
@@ -1425,6 +1465,25 @@ nothing.
 the connection handling for a button a human presses and then walks away from. Recorded so it is not
 rediscovered as an idea.
 
+### Priority, and the yielding that Beat gave for free
+
+One loop has to choose between the tenants, and the old stack's choice was mostly implicit: three
+periodic tasks, one worker at `--concurrency=1`, whoever's tick came up. Only half of it was
+written down, and that half is the important one — a guard at the top of `run_match_identity_jobs`
+that returned early while **any** unfinished gather-info or translate job existed, with the comment
+that a background hunch must never delay the work someone asked for and is waiting on.
+
+So priority is data here. `PALIMPSEST_RUNNER_SOURCES` is an ordered list of dotted paths, highest
+first, and a source may additionally declare `yields_to`: not "after you" but "not while you have
+anything outstanding at all". The distinction matters because a slice is a model call long — an
+identity scan that takes one slice between two gather-info phases still delays the gather by that
+call. The order is gather-info first, identity scanning last, with scanning yielding to it.
+
+`service` owns the loop and the registry, and resolves those paths at startup; it imports neither
+app. That is also why the runner lives in `service` rather than `vault`: `vault` may not import
+`study`, so a runner owned by `vault` could never host a study tenant without breaking the one-way
+arrow, while one owned by `service` imports neither and asks for its sources by name.
+
 ### Slices, not "run the job to the end"
 
 The loop could take one job and run it to completion. It takes a slice instead, and all four
@@ -1452,12 +1511,46 @@ which is the control that matters when each slice spends money.
     image: palimpsest-api        # same image, different command
     command: ["python", "manage.py", "run_jobs"]
     restart: unless-stopped
+    environment:
+      PALIMPSEST_ROLE: runner    # skips migrate and collectstatic; see below
+    stop_grace_period: 90s       # long enough to finish a slice and let go
     # env_file, extra_hosts and the ./server mount exactly as `api`
     volumes:
       - ./server:/app
       - ./media:/srv/media
       - runstate:/srv/run        # the heartbeat; see below
 ```
+
+**Built December 2026, and four things the stanza above did not foresee.**
+
+*A management command is the normal container command for a Django worker.* `qcluster`, `rqworker`
+and `process_tasks` are all exactly this, and celery is the odd one out in shipping a binary of its
+own; `manage.py` has already loaded settings, applications and connections, which a bare script
+would have to reproduce with `django.setup()`. So `service/management/commands/run_jobs.py` is the
+entry point and is deliberately thin — everything testable lives in `service/runner/`.
+
+*The runner is PID 1, and the kernel does not apply a signal's default action to PID 1 unless a
+handler is installed.* `entrypoint.sh` ends in `exec "$@"`, `BaseCommand` installs no handlers, so
+`docker compose stop runner` — the off switch this heading calls the control that matters — would
+have been ignored for the whole grace period and then become a SIGKILL mid-slice. **The fix is in
+the Python, not the shell**: the loop installs a SIGTERM handler that sets a flag, finishes the
+slice, releases the lock and exits 0. The `exec` is right and must stay; a shell left as PID 1
+would swallow the signal instead. Measured: `docker compose stop runner` returns in under a second.
+Also why the loop sleeps in one-second pieces rather than one call — under PEP 475 a handler that
+only sets a flag does not interrupt `time.sleep`, so a whole idle period would outlast Docker's
+default ten-second grace.
+
+*The shared entrypoint had to learn there are two roles.* It runs `migrate` and
+`collectstatic --clear`, and a second container doing both means two concurrent migrates on a cold
+start and a `--clear` against the volume nginx is serving. `PALIMPSEST_ROLE` (default `api`) guards
+it: the runner takes the `dbwait` half and skips the rest. A guard rather than a second entrypoint,
+so the boot sequence does not exist twice and drift once — and the api's path through the file is
+unchanged.
+
+*And `/srv/run` has to exist in the image, owned by `app`.* Docker seeds an empty named volume from
+the image's own directory, ownership included; with no such directory behind it the volume is
+created owned by root and the first heartbeat fails with `Permission denied`. It is in the same
+`mkdir -p`/`chown` as `/srv/django-static` and `/srv/media` for exactly that reason.
 
 ### Exactly one runner, and the trap in enforcing it
 
@@ -1469,6 +1562,18 @@ already there and no table of its own.
 > transparently, so a dropped connection leaves the loop running with no lock and no error anywhere.
 > Re-assert and verify the lock **every tick** — cheap — and exit when it is not held, rather than
 > taking it once at startup and trusting it for the life of the process.
+
+**As built, the order of those two words matters.** `assert_sole_runner()` *asks* `pg_locks` whether
+this backend still holds the lock, and only tries to take it when it does not. Trying
+unconditionally would be wrong in a way that looks right: the same session may take the same key
+many times, each acquisition needing its own release, and balancing that count across a reconnect is
+a counting problem with a silent wrong answer at the end of it. Asking first makes the tick
+idempotent, and makes a re-acquisition mid-life *visible* — it is logged as a warning, because
+between the dropped connection and that tick the lock was held by nobody.
+
+Two int4 keys, `(20401, 1)`, rather than one int8, so the `pg_locks` query can compare against the
+pair directly instead of shifting a bigint apart. A second runner exits 3 and names the lock; that
+is verified against a real database in `service/tests/test_runner_loop.py` and in the container.
 
 ### Resilience: four failure modes, four different answers
 
@@ -1504,17 +1609,44 @@ run and leaves the manifest flag unset, so a later run picks it up again.
 makes *worse* than a hang: a slice that reports work done spins with no sleep, burning a model call
 per iteration for as long as nobody is watching. Nothing in the current code guards it.
 
-The guard is a **progress fingerprint**: a cheap tuple taken before and after each slice — phase,
-`len(remaining_facets)`, `len(remaining_blocks)`, `sum(pyramid_attempts.values())`. A slice that
-claims work with the fingerprint unchanged is a no-progress tick; after three consecutive ones on the
-same job, set `BackgroundJob.stopped_reason` — **not** `stopped_at`, which only means the slice was
-released; see "What the pane must be able to say" below — log why, and move on to the next job.
+The guard is a **progress fingerprint**: a cheap tuple taken before and after each slice. A slice
+that claims work with the fingerprint unchanged is a no-progress tick; after three consecutive ones
+on the same subject, record that it was given up on — **not** `stopped_at`, which only means the
+slice was released; see "What the pane must be able to say" below — log why, and move on.
 
 > **The pyramid phase breaks a naive fingerprint.** A down step writes a digest and changes nothing
 > in the cursor — the itinerary shrinks in the live tree, which is exactly the design. So the
 > fingerprint must carry a term the pyramid moves: the identity of `PyramidWalk.for_root(...)
 > .report()["next_step"]`. Without it the watchdog stops the pyramid phase on its third step, every
 > time, and the symptom looks like a stuck job rather than a wrong watchdog.
+
+**Amended December 2026: there is no single fingerprint tuple, because there is more than one
+tenant.** The design named one — phase, `len(remaining_facets)`, `len(remaining_blocks)`,
+`sum(pyramid_attempts.values())` — and every term in it is gather-info's. Not one of them moves when
+an identity scan does a slice: `build_dossier` moves only the task's phase, and `compare` moves only
+the candidate verdicts. That is the pyramid trap again, same shape, second tenant — the watchdog
+would abandon **every** scan on its third slice, and the symptom would again look like a stuck job.
+
+So the fingerprint is a method on the subject, and each goal supplies its own terms:
+
+  * *gather-info job*: phase, the two cursor lengths, the attempt total, and the pyramid's next step.
+  * *match-identity task*: `phase`, `frontier.radius`, `frontier.exhausted`, the sum of
+    `len(remaining_context_ids)` across its unfinished jobs, and the count of candidates still at
+    `TRIAGE`/`PENDING` — that last term is what a compare slice moves and nothing else does.
+
+A fingerprint that cannot be taken at all (it raised) counts as neither progress nor stillness.
+Guessing either way is worse than not knowing, so the strike is simply not recorded.
+
+**And a slice has three outcomes, not two.** `one_slice()` returning a boolean was enough for a
+pipeline whose slices either progress or raise. `_slice_match_identity` has paths that deliberately
+consume nothing and ask again next tick: a model refusal during triage leaves the whole batch on the
+cursor, because dropping it would silently lose a chapter. **Under Beat those paths waited an
+interval; under a loop that only sleeps when idle they would spin immediately, having already paid
+for a call.** The clock this design removes was doing load-bearing work for the scan, which is the
+one place removing it is not free. Hence `DEFERRED` beside `WORKED` and `NOTHING`: work exists,
+nothing was consumed, so the loop sleeps *and* records no strike. The slice source also stamps a
+`retry_not_before` in its own status JSON, so one sick identity does not re-ask every idle period —
+a key, not a column.
 
 **5. A crash loop.** Job crashes the runner, Docker restarts, same job, same crash. Count resumes
 per job and stop a job that has been resumed more than three times. See the storage note below.
@@ -1538,6 +1670,14 @@ That is not a restriction to work around; it shapes the design:
   schema.
 - The resume count and the no-progress count go into the existing `gather_info_status` JSON, whose
   real shape `BackgroundJob.JobGatherInfoStatus` already documents. Adding a key is not DDL.
+
+  > **As built, only the resume count is in the JSON.** The no-progress strikes are in process
+  > memory — a bounded map from subject key to strike count, the least recently touched forgotten
+  > first — because they are only ever read three ticks apart by the process that wrote them, and
+  > writing a row for each would put a transaction in the middle of the guard against a job that is
+  > already misbehaving. The cost is that a restart forgets them, so a no-progress job gets three
+  > more slices after a restart. That is the right trade while the strikes are cheap and the
+  > restarts are rare, and it is a counter, not a decision: `stopped_reason` is still durable.
 - Before writing an unknown key there, confirm the old worker's own pydantic model ignores extras
   rather than rejecting them — pydantic v2 ignores by default, but the old model may set
   `extra="forbid"`. It only matters if the old worker is ever booted against the shared database
@@ -1572,26 +1712,76 @@ A key in the status JSON was the alternative, and it was declined. The runner is
 writer of that JSON, and burying a durable fact about a job inside the cursor it walks confuses the
 record with the bookmark.
 
+**And an abandoned identity scan is not a `stopped_reason` at all.** That column is on
+`BackgroundJob`, and it is the right place for a gather-info job. A match-identity slice is
+attributed to the **task**: its triage batch deliberately spans several sections, filling one
+Decisions call from as many jobs as it takes, because the dossier travels once and the questions are
+cheap. So there is no one job to blame, and no job was given up on either — the task simply stopped
+asking. The runner parks it instead: `phase = 'dormant'` with a `note` saying why, which is exactly
+what `TaskMatchIdentity.note` already documents itself as ("why a dormant task went dormant"). No new
+column, no migration, and nothing that phase B forbids. `stopped_reason` keeps its two slugs and its
+one meaning.
+
+The consequence for the pane is in §14's own list of what it must be able to say: a parked scan
+reports through the task's phase and note, not through a fifth job state, so
+`BackgroundTaskSerializer` has to carry `match_identity_status` and the task's phase and note — it
+sends neither today — and the frontend's `BackgroundTask.goal` union (`'translate' | 'gather-info'`)
+has to learn `'match-identity'`. That is step 6 of the build order.
+
 ### Build order
 
-1. **The start endpoints.** `start_gather_info` and `start_essentials_pyramid`: turn the posted
-   `GatherOptions` into a task with its `needs` and `estimated_phases` and fan out one job per
-   section. Writes rows nothing reads yet, which is harmless and fully testable without a model.
-   This is also where the old worker can be booted **once, deliberately**, against a scratch task, to
-   watch the new API report a real job through `active_background_task/` — validating the reporting
-   half against known-good writes before any new code writes a row. The only test the new code
-   cannot give itself.
-2. **The loop**, with the watchdogs above and a slice function that does nothing but log. Proves
-   the lock, the heartbeat, the restart behaviour and the fairness, with nothing at stake.
-3. **The phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
+The three steps planned, with the four actually taken in December 2026 against them. The order
+changed: the loop went first, because the start endpoints write rows for a runner and it was worth
+having the runner to write them for.
+
+1. **DONE — where the runner lives.** `service/management/commands/run_jobs.py` over
+   `service/runner/`, with slice sources registered by dotted path. See "A process, not a thread"
+   for the three things the container cost that the stanza there did not foresee.
+2. **DONE — the loop**, with the watchdogs above and no slice sources at all: an empty registry is
+   the honest state of this backend, and the loop says so once at startup and then idles. Proves
+   the lock, the heartbeat, the signal handling and the fairness with nothing at stake.
+   `run_jobs --self-test` runs it against three demonstration subjects — one that progresses, one
+   that claims work and moves nothing, one that defers — so the watchdogs can be watched working in
+   the container. Those subjects are registered by no settings file and are reachable only through
+   that flag.
+3. **DONE — the compose stanza and `runstate`**, with `/api/health/` reporting the last tick.
+   A report and never a verdict: a stack with no runner is a healthy stack, and `web` is gated on
+   `api` being healthy, so a missing heartbeat must not take the site down when somebody stops the
+   runner to save money.
+4. **DONE — the start endpoints, all four.** `start_gather_info` and `start_essentials_pyramid`
+   turn the posted `GatherOptions` into a task with its `needs` and `estimated_phases` and fan out
+   one job per section; `start_scan` and `rebuild_dossier` seed or wake the one match-identity task
+   for an identity. Rows nothing reads yet, which is harmless and fully testable without a model.
+   The pure halves they needed are `vault/tools/scheduling.py` (phase planning, task and job
+   creation) and `vault/tools/scanning.py` (the candidate queryset, the task, the frontier) — both
+   model-free, like everything else in `vault/tools/`.
+5. **The phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
    a section whose blocks are summarised but not clustered reports exactly that.
+6. **Identity scanning**: the generating tools (`build_dossier`, `triage_contexts`,
+   `compare_candidate`, `record_triage_results`), then its slice source with the per-goal
+   fingerprint and the deferral backoff, then the serializer and frontend-type additions the pane
+   needs.
 
-Before step 3 there is a decision §5 forces: `vault/tools/` holds pure logic and **imports no model
-client**, and `study/tools/answering.py` cannot be imported from `vault` — the dependency arrow
-points the other way. So the generating half needs either a shared answering module below both apps
-or a new `vault` package that is allowed a client, with `tools/` kept clean. Not settled here.
+The step-1 idea of booting the old worker once against a scratch task, to watch
+`active_background_task/` report a known-good write, was **not** done: as of December 2026 the old
+project is to be left alone entirely. The reporting half is covered by the endpoint's own tests
+instead, which is weaker evidence and is recorded as such.
 
-### A note on the two reason strings
+**A bug inherited and not reproduced.** `create_gather_info_task` replaces whatever was already
+running over the subtree, and the old code did that by deleting *every* task with a job in those
+sections. A match-identity task has one job per section it is triaging — so a gather run over a book
+deleted the identity scans over that book, taking the frontier and the dormancy with them, which is
+the opposite of what `TaskMatchIdentity` is designed for. The port filters the replacement to
+`goal=GATHER_INFO`. There is a test named for it.
+
+Before step 5 there is a decision §5 forces, and it is **still open**: `vault/tools/` holds pure
+logic and **imports no model client**, and `study/tools/answering.py` cannot be imported from
+`vault` — the dependency arrow points the other way. So the generating half needs either a shared
+answering module below both apps or a new `vault` package that is allowed a client, with `tools/`
+kept clean. Nothing built so far has prejudged it: the loop knows nothing about models, and the four
+start endpoints make no call.
+
+### A note on the reason strings — now done
 
 `NEEDS_MODEL` and `NEEDS_WORKER` in `vault/urls.py` describe what a feature needs at *runtime* —
 accurate for the person pressing the button, and misleading as a to-do list: both families also need
@@ -1600,16 +1790,56 @@ generating code that does not exist. Compare the study six, where the 501 is rai
 library route gains its implementation, so that a 501 from `vault` keeps meaning "not built" and
 never comes to mean "no key".
 
+**Done, December 2026, and the count in this section was wrong.** It said "the two `NEEDS_WORKER`
+routes"; there were **five** 501s in `vault/urls.py`, under **three** reasons, and four of them were
+waiting on the runner rather than on a model in the request:
+
+  * `section/.../job/start_gather_info` and `.../start_essentials_pyramid` (`NEEDS_WORKER`)
+  * `found-identity/<pk>/start_scan/` (`NEEDS_SCAN`) and `.../rebuild_dossier/` (`NEEDS_MODEL`) —
+    the second of these only *looked* like a model route: queuing a rebuild is setting a phase.
+
+All four are implemented. `NEEDS_WORKER` and `NEEDS_SCAN` are gone, and what is left under
+`NEEDS_MODEL` is the two routes that need a model **in the request**: the facet editor's "draft
+these prompts" button and the per-block `run_gather_info`, which the old server ran synchronously.
+Both generate records and hand them straight back; there is nothing to queue and nobody to queue it
+for.
+
+One deliberate refusal survives inside an implemented route. `rebuild_dossier` took
+`{"inline": true}` on the old server and built the dossier in the request; here that body answers
+501 and says why, rather than being quietly ignored. Answering "queued" to somebody who asked for
+the blocking path would be the wrong kind of compatible.
+
 ### Verification
 
-- [ ] Two runners started at once: the second exits, naming the lock.
+Ticked where it is done. The automated ones are `service/tests/test_runner_loop.py`,
+`test_runner_parts.py` and `test_health.py`; the container ones were run by hand in December 2026
+against the local `own` database.
+
+- [x] Two runners started at once: the second exits, naming the lock. *(Both: a test against a real
+      database, and two containers — the second exits 3 and prints the key.)*
+- [x] A slice stubbed to return "did work" and change nothing: the job is stopped after three ticks,
+      not spun on. *(Test, and visible in `run_jobs --self-test`.)*
+- [x] A pyramid-shaped subject of at least three steps — cursor unmoved, next step moving: **not**
+      stopped by the previous guard.
+- [x] Idle: one heartbeat per tick and nothing else. Asserted at two queries for the first tick (the
+      lock check and the lock) and no model calls.
+- [x] A deferred slice sleeps rather than asking again at once, and earns no strike. *(The money
+      path; test, and visible in the self-test.)*
+- [x] `docker compose stop runner`: the handler fires, the slice finishes, the lock is released,
+      exit 0 — in under a second rather than at the end of the grace period.
+- [x] `/api/health/` reports the last tick, and reports a runner-less stack as healthy.
 - [ ] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and
-      no record is written twice.
+      no record is written twice. *Needs a real slice; step 5.*
 - [ ] A slice stubbed to sleep past `SLICE_BUDGET_SECONDS`: the alarm fires, the attempt is counted,
-      the loop continues.
-- [ ] A slice stubbed to return "did work" and change nothing: the job is stopped after three ticks,
-      not spun on.
-- [ ] A pyramid run of at least three steps: **not** stopped by the previous guard.
+      the loop continues. *The alarm is armed per slice and cancelled on return; the stub for it
+      waits on step 5, since "the attempt is counted" is the subject's own accounting.*
 - [ ] The connection dropped under the runner (restart the database in `own` mode): the loop exits
-      rather than continuing unlocked.
-- [ ] Idle for a minute: one heartbeat per `IDLE_SECONDS`, no queries beyond the poll, no model calls.
+      rather than continuing unlocked. *The tick-by-tick re-assertion is built and unit-tested; the
+      pull-the-plug run is not done.*
+- [ ] A scan of at least four slices (dossier, triage, compare, expand) is not abandoned. *Step 6.*
+- [ ] A triage that returns a refusal does not re-ask within an idle period, and loses no context.
+      *Step 6.*
+- [ ] A scan started while a gather-info job is unfinished does not take a slice until it finishes.
+      *The yielding is built and unit-tested with stub sources; the real pairing waits on step 6.*
+- [ ] A dormant task costs nothing: no model call, no row written, one poll per idle period.
+      *Step 6.*

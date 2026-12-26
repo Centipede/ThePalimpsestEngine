@@ -1,7 +1,7 @@
 """
-The staff maintenance endpoints that this backend can actually answer.
+The staff maintenance endpoints for one section.
 
-Three of them, all read-only or pure database work:
+Five of them. Three are read-only or pure database work:
 
   * `active_background_task` -- what the worker is doing. Nothing here runs a
     worker, so it reports whatever the old server last left behind, which is the
@@ -12,7 +12,20 @@ Three of them, all read-only or pure database work:
     that something else would have to make.
   * `remove_records` -- the destructive one, and pure Postgres.
 
-The endpoints that start work answer 501 instead; see vault/urls.py.
+And two start background work, which since the runner exists means writing rows
+and returning:
+
+  * `start_gather_info` -- turns the posted options into a task with its phases
+    and fans out one job per section in the subtree.
+  * `start_essentials_pyramid` -- the same machinery with the three essentials
+    the pyramid needs, plus the walk's report so the caller sees the size of what
+    it just asked for.
+
+Neither makes a model call, and neither waits: the runner picks the rows up
+within one idle period. What they queue IS a run of model calls, so a backend
+with no provider key writes rows that the runner will fail to act on -- which is
+the honest state of this repository and is visible in the info pane rather than
+hidden behind a refusal here.
 """
 
 from django.db.models import F
@@ -35,10 +48,12 @@ from vault.models import (
     LSSection,
     SectionInfoRecord,
 )
+from vault.models.background import BackgroundTask
 from vault.serializers import BackgroundTaskSerializer
 from vault.tools.essentials import ABSORBED, invalidate_absorbed_ancestors
 from vault.tools.manifests import remove_from_manifest, remove_from_manifest_batch
 from vault.tools.pyramid import PyramidWalk
+from vault.tools.scheduling import create_gather_info_task
 
 
 def _section_of(bookmn, secpf):
@@ -82,6 +97,123 @@ class SectionEssentialsPyramidStatusView(APIView):
         section = _section_of(bookmn, secpf)
         force = bool(request.query_params.get("force"))
         return Response(PyramidWalk.for_root(section, force=force).report())
+
+
+def _needs_from(payload):
+    """
+    A `GINeeds` from what the tools panel posted.
+
+    Every level defaults to empty, so a body that names only one level asks for
+    only that level. `for_segments` is always empty: segments are an overlay for
+    reading, and nothing gathers against them.
+    """
+    section_req = payload.get("section", {})
+    contexts_req = payload.get("contexts", {})
+    content_req = payload.get("content", {})
+
+    return BackgroundTask.GINeeds(
+        # 'absorbed' in section.essentials is what asks for the pyramid rather
+        # than the plain context-free section digest. See plan_gather_info_phases.
+        for_sections=BackgroundTask.GIOrderList(
+            essentials=section_req.get("essentials", []),
+            facets=section_req.get("facets", []),
+        ),
+        # The grouping level on its own: cluster what the blocks already hold,
+        # without re-running the block-level facet queries.
+        for_contexts=BackgroundTask.GIContextList(
+            facets=contexts_req.get("facets", [])
+        ),
+        for_content=BackgroundTask.GIOrderList(
+            essentials=content_req.get("essentials", []),
+            facets=content_req.get("facets", []),
+        ),
+        for_segments=BackgroundTask.GIOrderList(essentials=[], facets=[]),
+    )
+
+
+class SectionStartGatherInfoView(APIView):
+    """
+    POST /book/<mn>/section/<pf>/maintenance/job/start_gather_info
+
+    Body: {"section": {...}, "contexts": {...}, "content": {...}, "force": false},
+    which is exactly what `GatherOptions` in the Vue app sends.
+
+    Returns {"status": "success", "task_id": n} once the rows are written. The
+    frontend reads nothing from the body -- it follows the work through
+    `active_background_task/` -- but the task id is what makes a log line or a
+    bug report possible.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, bookmn, secpf):
+        section = _section_of(bookmn, secpf)
+        needs = _needs_from(request.data)
+        task, error = create_gather_info_task(
+            section, needs, force=bool(request.data.get("force", False))
+        )
+        if error:
+            # 400 and not 500: "you asked for nothing" is a statement about the
+            # body, and the panel can put it in front of the person who pressed.
+            return Response({"status": "error", "message": error}, status=400)
+        return Response({"status": "success", "task_id": task.id})
+
+
+class SectionStartEssentialsPyramidView(APIView):
+    """
+    POST /book/<mn>/section/<pf>/maintenance/job/start_essentials_pyramid
+
+    Body: {"force": false, "outline": true}
+
+    The same machinery as start_gather_info with section.essentials =
+    ['digest', 'outline', 'absorbed'], which is the combination the pyramid
+    needs. It exists as its own endpoint because that is the whole of what anyone
+    wants when they ask for the pyramid, and because asking for it by listing
+    three essentials invites listing two of them.
+
+    Nothing is deleted first. A section whose digest predates the pyramid is
+    recognised by having no own summary and is written again; one already done is
+    skipped. So the same call can be made twice, or interrupted and made again,
+    and only does what is still owed -- which is what `force` is for when that is
+    not what you want.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, bookmn, secpf):
+        section = _section_of(bookmn, secpf)
+        force = bool(request.data.get("force", False))
+
+        essentials = ["digest", ABSORBED]
+        if request.data.get("outline", True):
+            essentials.insert(1, "outline")
+
+        needs = BackgroundTask.GINeeds(
+            for_sections=BackgroundTask.GIOrderList(
+                essentials=essentials, facets=[]
+            ),
+            for_contexts=BackgroundTask.GIContextList(facets=[]),
+            for_content=BackgroundTask.GIOrderList(essentials=[], facets=[]),
+            for_segments=BackgroundTask.GIOrderList(essentials=[], facets=[]),
+        )
+
+        task, error = create_gather_info_task(section, needs, force=force)
+        if error:
+            return Response({"status": "error", "message": error}, status=400)
+
+        # The same report the status endpoint gives, so that the panel can say
+        # how many steps were just queued without a second round trip.
+        report = PyramidWalk.for_root(
+            section, force=force, needs=essentials
+        ).report()
+        return Response(
+            {
+                "status": "success",
+                "task_id": task.id,
+                "totals": report["totals"],
+                "next_step": report["next_step"],
+            }
+        )
 
 
 class SectionRemoveRecordsView(APIView):

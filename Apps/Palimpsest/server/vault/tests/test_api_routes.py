@@ -52,17 +52,17 @@ class NotMigratedTests(RoutesTestCase):
         Not the generic sentence. Each of these is a button in the staff UI, and
         a reason that merely says "not migrated" has not answered the person who
         pressed it.
+
+        Two reasons used to be here and are gone: the four routes that only had
+        to write a row for a background process now do exactly that. What is left
+        needs a model in the request itself.
         """
         cases = {
             reverse("facet-query-populate", kwargs={"pk": self.facet.pk}): "language model",
-            reverse("section-start-gather-info", kwargs=self.section_kwargs()): "background worker",
-            reverse("section-start-essentials-pyramid", kwargs=self.section_kwargs()): "background worker",
             reverse(
                 "content-run-gather-info",
                 kwargs={**self.section_kwargs(), "blockpi": "0.p"},
             ): "language model",
-            reverse("found-identity-start-scan", kwargs={"pk": 1}): "identity scan",
-            reverse("found-identity-rebuild-dossier", kwargs={"pk": 1}): "language model",
         }
 
         client = self.as_curator()
@@ -78,7 +78,7 @@ class NotMigratedTests(RoutesTestCase):
         would say more about the system than a stranger should learn.
         """
         anonymous = APIClient()
-        url = reverse("section-start-gather-info", kwargs=self.section_kwargs())
+        url = reverse("facet-query-populate", kwargs={"pk": self.facet.pk})
         self.assertEqual(anonymous.post(url, {}, format="json").status_code, 401)
 
     def test_an_unrouted_path_answers_501_with_the_path(self):
