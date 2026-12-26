@@ -67,10 +67,20 @@ class SectionActiveBackgroundTaskView(APIView):
     def get(self, request, bookmn, secpf):
         section = _section_of(bookmn, secpf)
 
+        # Unfinished first, then the most recently started -- **nulls last**,
+        # which the old ordering got wrong the moment a second goal existed.
+        # `-started_at` puts NULLs first in Postgres, and an identity scan's jobs
+        # are never started individually (a triage batch spans several of them),
+        # so a scan enqueued over a book would have hidden the gather-info run
+        # actually working in this section.
         job = (
             BackgroundJob.objects.filter(in_section=section)
-            .select_related("of_task")
-            .order_by("-started_at")
+            .select_related("of_task", "of_task__for_identity")
+            .order_by(
+                F("finished_at").asc(nulls_first=True),
+                F("started_at").desc(nulls_last=True),
+                "-pk",
+            )
             .first()
         )
         if job is None:

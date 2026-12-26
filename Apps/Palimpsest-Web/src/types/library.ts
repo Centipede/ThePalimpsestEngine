@@ -177,13 +177,44 @@ export interface BackgroundJob {
   // will come back to this job. This is what does: set only when the runner has given up.
   stopped_reason: JobStopReason | null;
   gather_info_status: BackgroundJobStatus;
+  /**
+   * The identity scan's per-section cursor: which of this section's unidentified contexts
+   * are still owed an answer. Empty for a gather-info job, and null before the runner has
+   * first looked inside the section - the seeding is lazy, so "not yet counted" and "none
+   * left" are deliberately different values.
+   */
+  match_identity_status: { remaining_context_ids?: number[] | null } | null;
+}
+
+/**
+ * An identity scan's own state, which is on the *task* and not on its jobs: a triage batch
+ * spans several of them, since the dossier travels once and the questions ride on it, so
+ * there is no one job a slice of a scan belongs to.
+ */
+export interface MatchIdentityState {
+  /** 'build_dossier' before there is anything to match against, then 'scanning', then 'dormant'. */
+  phase?: 'build_dossier' | 'scanning' | 'dormant' | (string & {});
+  /** Why it parked, or that it has looked everywhere within reach. Written for a person to read. */
+  note?: string | null;
+  frontier?: { seed_section_pf?: string; radius?: number; exhausted?: boolean };
+  /** Set when a slice could not do its work; the runner leaves the scan alone until then. */
+  retry_not_before?: string | null;
 }
 
 export interface BackgroundTask {
   id: number;
-  goal: 'translate' | 'gather-info';
+  // 'translate' is the old worker's third goal, kept because its rows are still in the
+  // table. Typed as a union plus string for the same reason as JobStopReason: the column
+  // has no database constraint and an unknown goal must still arrive and be shown.
+  goal: 'translate' | 'gather-info' | 'match-identity' | (string & {});
   title: string | null;
   language_target: string;
+  /** Who the scan is looking for. Null for every other goal; a scan has no title. */
+  identity_name: string | null;
+  /** The scan's state. Empty for every other goal. */
+  match_identity: MatchIdentityState | null;
+  /** When the runner last took a slice of this task, which for a scan is the whole of "is anything happening". */
+  last_sliced_at: string | null;
   jobs: BackgroundJob[];
 }
 

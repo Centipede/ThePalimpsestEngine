@@ -1,10 +1,16 @@
 """
 Background work records: a task and its jobs.
 
-Read-only here, and read-only in fact -- nothing in this backend runs a job. The
-section info pane polls `active_background_task` to follow work the old server's
-worker started, which is why these are migrated at all: with the worker absent
-the pane shows "nothing running", and that is the truth.
+Read-only here. The section info pane polls `active_background_task` to follow
+what the runner is doing in a section -- which, since December 2026, is a real
+answer rather than the "nothing running" that was true while there was no runner.
+
+**Both goals have to read well here**, and they are shaped differently. A
+gather-info task's progress is in its jobs, one per section, each with a phase
+and a cursor; an identity scan's progress is in the *task*, because its triage
+batches span several of its jobs. So the task carries `match_identity` and the
+job carries `match_identity_status`, and a pane that shows one goal's fields for
+the other shows empty boxes.
 """
 
 from rest_framework import serializers
@@ -35,12 +41,40 @@ class BackgroundJobSerializer(serializers.ModelSerializer):
             "stopped_reason",
             "finished_at",
             "gather_info_status",
+            # Sent for both goals, and empty for the one it is not about. For an
+            # identity scan this is the per-section cursor -- the contexts in
+            # this section still owed an answer -- and it is the only per-job
+            # progress a scan has.
+            "match_identity_status",
         ]
 
 
 class BackgroundTaskSerializer(serializers.ModelSerializer):
     jobs = BackgroundJobSerializer(many=True, read_only=True)
 
+    # The identity being scanned, by name, for the pane's heading: a scan has no
+    # title, and "match-identity" over a list of chapter rows says nothing about
+    # which person is being looked for.
+    identity_name = serializers.CharField(
+        source="for_identity.name", read_only=True, allow_null=True
+    )
+
     class Meta:
         model = BackgroundTask
-        fields = ["id", "goal", "title", "language_target", "jobs"]
+        fields = [
+            "id",
+            "goal",
+            "title",
+            "language_target",
+            "identity_name",
+            # The scan's own state: phase, note, frontier. `phase` is
+            # 'build_dossier', 'scanning' or 'dormant', and the note is what the
+            # runner wants a person to read -- why it parked, or that it has
+            # looked everywhere within reach. Empty for a gather-info task.
+            "match_identity",
+            # When the runner last took a slice of this task. For a scan it is
+            # the whole of "is anything happening", since a scan's jobs are not
+            # gripped one at a time the way a gather-info job is.
+            "last_sliced_at",
+            "jobs",
+        ]

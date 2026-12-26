@@ -18,8 +18,10 @@ from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
+from vault.models import BackgroundJob, BackgroundTask
 from vault.tests import factories
 
 
@@ -164,6 +166,62 @@ class MaintenanceRouteTests(RoutesTestCase):
         response = self.as_curator().get(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b"")
+
+    def test_a_scan_is_reported_with_the_name_of_who_is_being_looked_for(self):
+        """
+        "match-identity" over a list of chapter rows says nothing about which
+        person is being looked for, and a scan has no title.
+        """
+        facet = factories.make_facet()
+        identity = factories.make_identity(facet=facet, name="Edward Hyde")
+        task = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.MATCH_IDENTITY,
+            for_identity=identity,
+            in_book=self.book,
+            match_identity={"phase": "scanning", "note": None},
+        )
+        BackgroundJob.objects.create(
+            of_task=task,
+            in_section=self.book.sections.get(path_full="main.ch1"),
+            match_identity_status={"remaining_context_ids": [7, 8]},
+        )
+
+        url = reverse("section-active-background-task", kwargs=self.section_kwargs())
+        payload = self.as_curator().get(url).json()
+        self.assertEqual(payload["goal"], "match-identity")
+        self.assertEqual(payload["identity_name"], "Edward Hyde")
+        self.assertEqual(payload["match_identity"]["phase"], "scanning")
+        self.assertEqual(
+            payload["jobs"][0]["match_identity_status"]["remaining_context_ids"],
+            [7, 8],
+        )
+
+    def test_a_scan_queued_over_a_book_does_not_hide_the_run_in_this_section(self):
+        """
+        `-started_at` puts NULLs first in Postgres, and a scan's jobs are never
+        started one at a time -- so the old ordering showed an idle scan instead
+        of the gather-info run actually working here.
+        """
+        section = self.book.sections.get(path_full="main.ch1")
+        facet = factories.make_facet()
+        identity = factories.make_identity(facet=facet, name="Edward Hyde")
+        scan = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.MATCH_IDENTITY,
+            for_identity=identity,
+            in_book=self.book,
+        )
+        BackgroundJob.objects.create(of_task=scan, in_section=section)
+
+        gathering = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.GATHER_INFO, title="Gathering"
+        )
+        BackgroundJob.objects.create(
+            of_task=gathering, in_section=section, started_at=timezone.now()
+        )
+
+        url = reverse("section-active-background-task", kwargs=self.section_kwargs())
+        payload = self.as_curator().get(url).json()
+        self.assertEqual(payload["goal"], "gather-info")
 
     def test_the_pyramid_status_reports_without_making_a_model_call(self):
         url = reverse("section-pyramid-status", kwargs=self.section_kwargs())

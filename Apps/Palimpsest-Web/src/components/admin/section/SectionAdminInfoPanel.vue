@@ -6,9 +6,23 @@
     </div>
 
     <div v-if="activeBackgroundTask" class="active-task">
-      <div class="active-task__goal">{{ activeBackgroundTask.goal }}</div>
-      <div v-if="activeBackgroundTask.title" class="active-task__title">{{ activeBackgroundTask.title }}</div>
+      <div class="active-task__goal">{{ describeGoal(activeBackgroundTask.goal) }}</div>
+      <!-- A scan has no title, so its heading is who it is looking for. -->
+      <div v-if="activeBackgroundTask.identity_name" class="active-task__title">{{ activeBackgroundTask.identity_name }}</div>
+      <div v-else-if="activeBackgroundTask.title" class="active-task__title">{{ activeBackgroundTask.title }}</div>
       <div v-if="taskRoot" class="active-task__root">{{ taskRoot }}</div>
+      <!-- The scan's progress is on the task, not on its jobs: a triage batch spans several
+           of them, so this line is the only one that says whether anything is happening. -->
+      <div
+        v-if="scanLine"
+        class="active-task__scan"
+        :class="{ 'active-task__scan--parked': activeBackgroundTask.match_identity?.phase === 'dormant' }"
+      >
+        {{ scanLine }}
+        <span v-if="activeBackgroundTask.last_sliced_at" class="active-task__sliced">
+          last slice {{ formatStamp(activeBackgroundTask.last_sliced_at) }}
+        </span>
+      </div>
 
       <div class="job-list">
         <template v-for="row in jobRows" :key="row.job.id">
@@ -28,10 +42,15 @@
               <span class="job-row__glyph">{{ jobGlyph(row.state) }}</span>
             </sl-tooltip>
             <span class="job-row__path" :title="row.job.in_section">{{ row.label }}</span>
-            <sl-tooltip :content="row.job.gather_info_status.phase" hoist>
+            <!-- A scan job has no phase of its own: what it has is how many of this
+                 section's unidentified mentions are still owed an answer. -->
+            <sl-tooltip v-if="isScan" :content="remainingTooltip(row)" hoist>
+              <span class="job-row__phase">{{ remainingLabel(row) }}</span>
+            </sl-tooltip>
+            <sl-tooltip v-else :content="row.job.gather_info_status.phase" hoist>
               <span class="job-row__phase">{{ phaseAbbrev(row.job.gather_info_status.phase) }}</span>
             </sl-tooltip>
-            <span class="job-row__facets">
+            <span v-if="!isScan" class="job-row__facets">
               <sl-tooltip
                 v-for="facetName in row.job.gather_info_status.remaining_facets || []"
                 :key="facetName"
@@ -42,7 +61,7 @@
               </sl-tooltip>
             </span>
             <sl-tooltip
-              v-if="row.job.gather_info_status.remaining_blocks?.length"
+              v-if="!isScan && row.job.gather_info_status.remaining_blocks?.length"
               content="Blocks left for the first remaining facet"
               hoist
             >
@@ -51,7 +70,7 @@
             <!-- A pyramid step that has been retried. The cap is 3, after which the step is
                  abandoned; the fix is to start the run again. -->
             <sl-tooltip
-              v-else-if="pyramidAttempts(row).length"
+              v-else-if="!isScan && pyramidAttempts(row).length"
               :content="pyramidAttemptsTooltip(row)"
               hoist
             >
@@ -272,7 +291,16 @@ import FindingContextInfo from '../info/FindingContextInfo.vue';
 import FindingOccurrenceInfo from '../info/FindingOccurrenceInfo.vue';
 import { useFacetsStore } from '../../../stores/facets.ts';
 import { useFacetExpectations } from '../../../composables/useFacetExpectations.ts';
-import { buildJobRows, describeStopReason, jobGlyph, taskRootPath, type JobRow } from '../../../utils/backgroundJobs';
+import {
+  buildJobRows,
+  describeGoal,
+  describeScan,
+  describeStopReason,
+  jobGlyph,
+  remainingContexts,
+  taskRootPath,
+  type JobRow,
+} from '../../../utils/backgroundJobs';
 
 /**
  * The left-hand admin pane for a section: what the backend is currently doing to it
@@ -352,6 +380,34 @@ const taskRoot = computed(() => activeBackgroundTask.value ? taskRootPath(active
 
 /** The task's jobs in tree order: the root section's job first, descendants indented. */
 const jobRows = computed<JobRow[]>(() => activeBackgroundTask.value ? buildJobRows(activeBackgroundTask.value.jobs) : []);
+
+/**
+ * An identity scan reads differently from a gather-info run, and the rows have to follow:
+ * a scan job has no phase, no facet list and no block cursor, so showing those columns for
+ * one puts four empty cells beside every chapter.
+ */
+const isScan = computed(() => activeBackgroundTask.value?.goal === 'match-identity');
+
+/** What the scan is doing, in a sentence; '' for any other goal. */
+const scanLine = computed(() => activeBackgroundTask.value ? describeScan(activeBackgroundTask.value) : '');
+
+/**
+ * The scan's cursor for one section. A section nobody has opened yet shows '?' rather than
+ * '0 left': the counting is lazy, and "none left" would be a claim the runner has not made.
+ */
+function remainingLabel(row: JobRow): string {
+  if (row.job.finished_at) return '✓';
+  const remaining = remainingContexts(row.job);
+  return remaining === null ? '?' : `${remaining}`;
+}
+
+function remainingTooltip(row: JobRow): string {
+  if (row.job.finished_at) return 'Every mention in this chapter has been looked at';
+  const remaining = remainingContexts(row.job);
+  return remaining === null
+    ? 'The runner has not opened this chapter yet, so nothing has been counted'
+    : `${remaining} unidentified mention(s) in this chapter still to ask about`;
+}
 
 function toggleJob(id: number) {
   expandedJobId.value = expandedJobId.value === id ? null : id;
@@ -553,6 +609,26 @@ defineExpose({ refreshTask: fetchActiveBackgroundTask });
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The scan's sentence, which is where a parked scan says why it parked. Wraps, unlike the
+   path above it: the note is written for a person to read, not to be truncated. */
+.active-task__scan {
+  margin-top: 0.35rem;
+  font-size: 0.72rem;
+  line-height: 1.35;
+  color: var(--sl-color-neutral-700);
+}
+
+.active-task__scan--parked {
+  color: var(--sl-color-warning-700);
+}
+
+.active-task__sliced {
+  display: block;
+  font-family: var(--sl-font-mono);
+  font-size: 0.65rem;
+  color: var(--sl-color-neutral-500);
 }
 
 .job-list {

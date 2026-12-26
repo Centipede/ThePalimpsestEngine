@@ -1768,9 +1768,8 @@ having the runner to write them for.
    finished. Each phase goes in by adding one function and one key.
 6. **DONE — identity scanning**, end to end: `vault/tools/generating/identity.py` holds the four
    generating tools, `vault/runner/matching.py` the slice source, and the two corrections this
-   section records are in it — the per-goal fingerprint and the deferral backoff. The frontend half
-   (the serializer fields and the pane's words for a parked scan) is the one piece of step 6 still
-   outstanding.
+   section records are in it — the per-goal fingerprint and the deferral backoff. The pane was
+   taught the second goal in the same step, and teaching it found a third thing: see below.
 
 The step-1 idea of booting the old worker once against a scratch task, to watch
 `active_background_task/` report a known-good write, was **not** done: as of December 2026 the old
@@ -1842,6 +1841,22 @@ Three details of the scan source are worth having written down, because each is 
     answered are drained. Dropping the rest would lose a chapter silently, which is the one failure
     here nobody would notice.
 
+**The pane, and the ordering bug a second goal exposed.** `active_background_task/` answers with
+the newest job in a section, and it ordered by `-started_at` — which in Postgres puts NULLs
+**first**. A scan's jobs are never started individually, so the moment a scan existed over a book,
+every section in it reported the idle scan instead of the gather-info run actually working there.
+Now: unfinished first, then started descending with nulls last.
+
+What the pane needed beyond that is small, and it is all about the two goals being different shapes.
+The task serializer sends `identity_name` (a scan has no title, and "match-identity" over a list of
+chapters says nothing about who is being looked for), `match_identity` and `last_sliced_at`; the job
+serializer sends `match_identity_status`. `describeScan()` turns the phase into a sentence and
+prefers the runner's own note to anything it would say itself, because that note is why a scan
+parked and is written for a person to read. The scan rows drop the phase, facet and block columns —
+a scan has no values for any of them — and show instead how many of that chapter's unidentified
+mentions are still owed an answer, with **`?` for a chapter nobody has opened yet**: the cursor is
+seeded lazily, so "not counted" and "none left" are different answers and the panel says so.
+
 **And one bug the container found that no test would have.** A fresh runner read the heartbeat left
 on the named volume by the *previous* runner, found it older than the staleness window, and exited 4
 before writing anything — and so did every process the restart policy put in its place, each logging
@@ -1904,6 +1919,9 @@ against the local `own` database.
 - [x] A question left undecided stays on its cursor; only the answered ones are drained.
 - [x] Giving up on a scan parks the task and touches no job's `stopped_reason`, and the parked task
       can still be woken by `start_scan`.
+- [x] A scan queued over a book does not hide the gather-info run working in a section of it.
+- [x] The pane shows a scan by the name of who it is looking for, a parked one with the runner's
+      words, and a gather-info run exactly as before. *(`SectionAdminInfoPanel.dom.test.ts`.)*
 - [ ] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and
       no record is written twice. *Needs a real gather slice; step 5.*
 - [ ] A slice stubbed to sleep past `SLICE_BUDGET_SECONDS`: the alarm fires, the attempt is counted,

@@ -1,4 +1,4 @@
-import type { BackgroundJob } from '../types/library';
+import type { BackgroundJob, BackgroundTask } from '../types/library';
 
 /**
  * What a job's timestamps say about it. `stopped` means a thread picked the job up and
@@ -56,6 +56,58 @@ const STOP_REASONS: Record<string, string> = {
 export function describeStopReason(reason: string | null): string {
     if (!reason) return '';
     return STOP_REASONS[reason] ?? reason;
+}
+
+/**
+ * The goals in words. The slugs are the server's vocabulary and read like slugs; the panel
+ * is the one place a person sees them, so it is the one place that should spell them out.
+ */
+const GOALS: Record<string, string> = {
+    'gather-info': 'Gathering information',
+    'match-identity': 'Looking for one identity',
+    translate: 'Translating',
+};
+
+export function describeGoal(goal: string): string {
+    return GOALS[goal] ?? goal;
+}
+
+/**
+ * What an identity scan is doing, in a sentence, or '' for any other goal.
+ *
+ * The scan's progress is on the task rather than on its jobs, so this is the only line in
+ * the panel that says whether anything is happening: a scan's jobs are not gripped one at a
+ * time the way a gather-info job is, and three of them can be drained by one call.
+ */
+export function describeScan(task: BackgroundTask): string {
+    if (task.goal !== 'match-identity') return '';
+    const state = task.match_identity;
+    if (!state) return 'Queued';
+    if (state.note) return state.note;
+    switch (state.phase) {
+        case 'build_dossier':
+            return 'Reading up on this identity before looking for it.';
+        case 'dormant':
+            return 'Parked. It wakes when another chapter is linked to this identity.';
+        case 'scanning': {
+            const radius = state.frontier?.radius ?? 0;
+            return radius
+                ? `Looking outwards from the chapter it started in, ${radius} step(s) out so far.`
+                : 'Looking in the chapter it started in.';
+        }
+        default:
+            return 'Queued';
+    }
+}
+
+/**
+ * How many of a section's contexts the scan still has to ask about, or null when this is
+ * not a scan job or nobody has counted yet. Null and 0 are different answers: the counting
+ * is lazy, so a section the runner has not opened yet reports null, not "none left".
+ */
+export function remainingContexts(job: BackgroundJob): number | null {
+    const remaining = job.match_identity_status?.remaining_context_ids;
+    return remaining == null ? null : remaining.length;
 }
 
 function segments(path: string): string[] {
