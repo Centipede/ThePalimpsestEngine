@@ -844,8 +844,9 @@ pip-tools. **Nothing else** — no celery, no OCR, no LLM SDKs, no `python-doten
 **Amended, December 2026: `openai` and `markdown` are in.** The two corpus study endpoints ask a
 language model, which is the one thing that cannot be done without an SDK; `markdown` renders the
 answer server-side, because a stored conversation re-read later should not depend on the frontend's
-renderer of the day. Both are reached from `study/tools/answering.py` and nowhere else, and the
-`vault/tools/` boundary grep is unaffected. Still no celery, no OCR, no worker, and no second
+renderer of the day. Both are reached from one module and nowhere else — later in the same month
+that module moved to `service/answering.py`, see §14 — and the `vault/tools/` boundary grep is
+unaffected. Still no celery, no OCR, no worker, and no second
 provider SDK.
 
 ### pgvector stays dormant, but provably present
@@ -1316,8 +1317,9 @@ of the library's six: a reader who presses "condense" learns that condensing nee
 the endpoint is missing.
 
 **All six are implemented as of December 2026, and none is a placeholder any more.** They are the
-only model calls in this backend, and every one of them goes through `study/tools/answering.py`,
-the single module that names a provider. With no key configured each answers the same 501, with the
+only model calls in this backend, and every one of them goes through the single module that names
+a provider — `study/tools/answering.py` when these six were built, `service/answering.py` from later
+the same month, when the library needed it too (§14). With no key configured each answers the same 501, with the
 same sentence, so a fresh checkout behaves exactly as it did — and in all six the key is checked
 *before* the request is judged, because with no key nothing can be answered whatever the request
 said.
@@ -1384,12 +1386,13 @@ view's prefetches is one query per section per kind, and a two-chapter fixture w
 
 ## 14. The runner
 
-Planned December 2026. **Steps 1 to 4 of the build order below were built the same month**, and
-this section has been amended where the design met the code rather than rewritten afterwards: the
-loop, its watchdogs and its container are in `Apps/Palimpsest/server/service/runner/`, and the four
-routes that only had to write a row and leave it for a background process now do exactly that. What
-is still missing is the generating half — the phases and the identity tools — which is step 5
-onwards and which needs the model-client decision at the end of the build order.
+Planned December 2026. **Steps 1 to 4 and step 6 of the build order below were built the same
+month**, and this section has been amended where the design met the code rather than rewritten
+afterwards: the loop, its watchdogs and its container are in
+`Apps/Palimpsest/server/service/runner/`, the two slice sources that give it something to do are in
+`vault/runner/`, and identity scanning runs end to end. What is still missing is **step 5**, the six
+gather-info phases, which is the bulk of the generating code and is why a gather-info task today has
+every job honestly queued and nothing walking them.
 
 Each heading below says, where it matters, what the design said and what building it changed. Two
 things changed enough to be worth reading before the surrounding prose: the progress fingerprint is
@@ -1756,11 +1759,18 @@ having the runner to write them for.
    creation) and `vault/tools/scanning.py` (the candidate queryset, the task, the frontier) — both
    model-free, like everything else in `vault/tools/`.
 5. **The phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
-   a section whose blocks are summarised but not clustered reports exactly that.
-6. **Identity scanning**: the generating tools (`build_dossier`, `triage_contexts`,
-   `compare_candidate`, `record_triage_results`), then its slice source with the per-goal
-   fingerprint and the deferral backoff, then the serializer and frontend-type additions the pane
-   needs.
+   a section whose blocks are summarised but not clustered reports exactly that. **Not built**, and
+   the way it is not built is deliberate: `vault/runner/gather.py` carries a `PHASES` mapping of
+   phase name to the function that walks one slice of it, `next_subject()` offers only jobs whose
+   phase is a key of it, and the mapping is empty. So a gather-info task's jobs sit **queued**,
+   which is what they are. Offering a job and failing it would spend three attempts and then
+   advance it past work nobody did, which reads in the pane as a finished section that is not
+   finished. Each phase goes in by adding one function and one key.
+6. **DONE — identity scanning**, end to end: `vault/tools/generating/identity.py` holds the four
+   generating tools, `vault/runner/matching.py` the slice source, and the two corrections this
+   section records are in it — the per-goal fingerprint and the deferral backoff. The frontend half
+   (the serializer fields and the pane's words for a parked scan) is the one piece of step 6 still
+   outstanding.
 
 The step-1 idea of booting the old worker once against a scratch task, to watch
 `active_background_task/` report a known-good write, was **not** done: as of December 2026 the old
@@ -1774,12 +1784,70 @@ deleted the identity scans over that book, taking the frontier and the dormancy 
 the opposite of what `TaskMatchIdentity` is designed for. The port filters the replacement to
 `goal=GATHER_INFO`. There is a test named for it.
 
-Before step 5 there is a decision §5 forces, and it is **still open**: `vault/tools/` holds pure
-logic and **imports no model client**, and `study/tools/answering.py` cannot be imported from
-`vault` — the dependency arrow points the other way. So the generating half needs either a shared
-answering module below both apps or a new `vault` package that is allowed a client, with `tools/`
-kept clean. Nothing built so far has prejudged it: the loop knows nothing about models, and the four
-start endpoints make no call.
+**The decision §5 forced is taken: the answering module moved below both apps.** `vault/tools/`
+holds pure logic and imports no model client, and `study/tools/answering.py` could not be imported
+from `vault` — the arrow points the other way. Of the two options, a shared module under `service/`
+or a second vault package allowed a client, the first won on one argument: the alternative is two
+modules that both know what an SDK is, and the rule worth keeping is that exactly one does. So
+`study/tools/answering.py` became **`service/answering.py`**, by `git mv`, with every importer
+rewritten to `from service import answering`. The mock targets in the study tests did not change —
+they name the importing module's attribute, `study.views.conversations.answering`, which is still
+what is patched.
+
+Two things came with it, both in `service/answering.py`:
+
+  * `answer_object`, a general JSON-schema answer. `answer_fields` is now a string-typed wrapper
+    over it, so the study side is unchanged, and the comparison step gets its booleans and numbers
+    as booleans and numbers rather than as strings to parse.
+  * `decide`, over the provider's decisions API: a batch of predicate questions against one cached
+    subject. This is what makes triage affordable — the dossier travels once and up to fifty
+    questions ride on it — and it returns `(answered, unanswered)`, because a refused question is
+    **not** a zero. It raises `ProviderUnavailable` when the installed SDK has no such API, which
+    keeps a version skew out of the money path.
+
+The vault side of the generating half is `vault/tools/generating/`, a sub-package beside the pure
+ones, exactly as `vault/tools/__init__.py` predicted in November. The boundary grep still comes back
+clean: nothing in there imports a vendor, because everything goes through `service.answering`.
+`wikipedia.py` joins `wikidata.py` as a named outbound exemption — an identity's article, fetched as
+plain text for its dossier. The old code fetched it with `verify=False`; that is not carried over,
+and the docstring says so.
+
+### The two slice sources, and why they are not the same shape
+
+`service/runner/` is the host and knows nothing about jobs; `vault/runner/` is the tenant side. The
+loop's interface is shaped the way it is because the two subjects are **different kinds of row**:
+
+  * **`gather.GatherInfoJob` is a job** — one section, one phase, its own cursor. Giving up on it is
+    `BackgroundJob.stopped_reason`, which is the column §14 added for exactly this.
+  * **`matching.IdentityScan` is a task.** A triage batch deliberately spans several of its jobs,
+    filling one call from as many sections as it takes, because the dossier travels once. So there
+    is no one job a slice belongs to; progress is the task's, and so is abandonment — `give_up`
+    parks it `dormant` with a note, and touches no job's `stopped_reason`. The abandoned-scan case
+    under "What the pane must be able to say" is therefore not a `stopped_reason` at all.
+
+Three details of the scan source are worth having written down, because each is a bug avoided:
+
+  * **Its fingerprint has five terms**, and the fifth is the count of candidates still waiting at
+    triage. Without it a slice that *compares* moves nothing the tuple can see, and every scan is
+    abandoned on its third slice — the pyramid trap in a second tenant, which is why failure mode 4
+    was rewritten.
+  * **`retry_not_before`** is a key in the task's own JSON, set when a slice consumed nothing. Under
+    Beat a refused triage call waited an interval; a loop that only sleeps when idle would ask again
+    at once, having already paid for the call. `DEFERRED` keeps the loop from spinning on this tick;
+    the key keeps it from asking again on every idle period after. It is stored as a **string**
+    rather than a datetime, because the poll compares it as text inside the JSON column and pydantic
+    renders UTC as `...Z` where Python renders `...+00:00` — two spellings of one instant, compared
+    lexicographically, is an off-by-an-unaccountable-amount waiting to happen.
+  * **A context left undecided stays on its job's cursor.** Only the questions that came back
+    answered are drained. Dropping the rest would lose a chapter silently, which is the one failure
+    here nobody would notice.
+
+**And one bug the container found that no test would have.** A fresh runner read the heartbeat left
+on the named volume by the *previous* runner, found it older than the staleness window, and exited 4
+before writing anything — and so did every process the restart policy put in its place, each logging
+that a tick hung when no tick had run. The file outlives the process by design, because the api
+container reads it to answer `/api/health/`, so the first tick now **claims** it before any later
+tick judges it. Two tests name it; the watchdog is unchanged from the second tick on.
 
 ### A note on the reason strings — now done
 
@@ -1828,8 +1896,16 @@ against the local `own` database.
 - [x] `docker compose stop runner`: the handler fires, the slice finishes, the lock is released,
       exit 0 — in under a second rather than at the end of the grace period.
 - [x] `/api/health/` reports the last tick, and reports a runner-less stack as healthy.
+- [x] A starting runner is not killed by the heartbeat the last one left. *Two tests, and the
+      container that found it.*
+- [x] A scan slice that only compares, or only builds a dossier, moves the fingerprint. *Three
+      tests, one per path, in `vault/tests/test_runner_sources.py`.*
+- [x] A refused triage call keeps its whole batch, defers, and is then left alone for a while.
+- [x] A question left undecided stays on its cursor; only the answered ones are drained.
+- [x] Giving up on a scan parks the task and touches no job's `stopped_reason`, and the parked task
+      can still be woken by `start_scan`.
 - [ ] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and
-      no record is written twice. *Needs a real slice; step 5.*
+      no record is written twice. *Needs a real gather slice; step 5.*
 - [ ] A slice stubbed to sleep past `SLICE_BUDGET_SECONDS`: the alarm fires, the attempt is counted,
       the loop continues. *The alarm is armed per slice and cancelled on return; the stub for it
       waits on step 5, since "the attempt is counted" is the subject's own accounting.*

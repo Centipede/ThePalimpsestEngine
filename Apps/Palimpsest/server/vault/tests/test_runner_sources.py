@@ -1,0 +1,572 @@
+"""
+The two slice sources: what the runner is actually given to do.
+
+These are the tests that would have caught the two corrections §14 records, so
+they are written at that level rather than at the level of the queries:
+
+  * a scan slice that compares, or builds a dossier, **moves the fingerprint** --
+    the designed tuple had no term for either, and the watchdog would have
+    abandoned every scan on its third slice;
+  * a triage call that comes back refused answers `DEFERRED`, keeps its batch, and
+    sets a retry window -- under a loop with no clock, treating it as work is how
+    the money goes.
+
+The loop itself is `service/tests/test_runner_loop.py`; here it is only used
+where a test is about the two of them together.
+"""
+
+from datetime import timedelta
+from unittest import mock
+
+from django.test import TestCase
+from django.utils import timezone
+
+from service import answering
+from service.runner.sources import Outcome, choose
+from service.tests.provider import WITH_KEY, Asked, NoProviderCalls
+from vault.models import BackgroundJob, BackgroundTask, FindingCandidate
+from vault.runner import gather, matching
+from vault.tests import factories
+from vault.tools import scanning
+from vault.tools.generating import identity as generating
+from vault.tools.scheduling import create_gather_info_task
+from vault.tests.test_scheduling import needs
+
+
+@WITH_KEY
+class ScanSourceTestCase(NoProviderCalls, TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.facet = factories.make_facet()
+        cls.book = factories.make_book(sections=5)
+        cls.sections = {
+            str(section.path_full): section for section in cls.book.sections.all()
+        }
+        cls.identity = factories.make_identity(
+            facet=cls.facet,
+            dossier=True,
+            dossier_info={"corpus_occurrence_count": 500},
+        )
+
+    def a_context(self, path_full="main.ch2", name="Mr Hyde"):
+        context, _ = factories.make_finding(
+            self.sections[path_full], self.facet, name=name
+        )
+        return context
+
+    def a_scan(self, seed="main.ch2"):
+        task, error = scanning.ensure_match_task(self.identity, self.sections[seed])
+        self.assertIsNone(error)
+        return task
+
+    def subject_for(self, task):
+        return matching.IdentityScan(BackgroundTask.objects.get(pk=task.pk))
+
+
+class ScanPollTests(ScanSourceTestCase):
+    def test_a_scan_is_offered_as_a_subject_keyed_on_the_task(self):
+        task = self.a_scan()
+        subject = matching.IdentityScanSource().next_subject()
+        self.assertIsInstance(subject, matching.IdentityScan)
+        self.assertEqual(subject.key, f"identity-task:{task.pk}")
+
+    def test_a_dormant_scan_is_not_offered(self):
+        task = self.a_scan()
+        payload = task.get_match_identity_obj()
+        payload.phase = "dormant"
+        task.set_match_identity_obj(payload)
+        task.save()
+        self.assertIsNone(matching.IdentityScanSource().next_subject())
+
+    def test_a_scan_inside_its_retry_window_is_not_offered(self):
+        task = self.a_scan()
+        payload = task.get_match_identity_obj()
+        payload.retry_not_before = (timezone.now() + timedelta(minutes=5)).isoformat()
+        task.set_match_identity_obj(payload)
+        task.save()
+        self.assertIsNone(matching.IdentityScanSource().next_subject())
+
+    def test_a_scan_past_its_retry_window_is_offered_again(self):
+        task = self.a_scan()
+        payload = task.get_match_identity_obj()
+        payload.retry_not_before = (timezone.now() - timedelta(minutes=5)).isoformat()
+        task.set_match_identity_obj(payload)
+        task.save()
+        self.assertIsNotNone(matching.IdentityScanSource().next_subject())
+
+    def test_the_identity_waited_on_longest_goes_first(self):
+        # last_sliced_at nulls first: one identity must not starve another.
+        first = self.a_scan()
+        first.last_sliced_at = timezone.now()
+        first.save(update_fields=["last_sliced_at"])
+
+        other = factories.make_identity(
+            name="Utterson", qid="Q77", facet=self.facet, dossier=True
+        )
+        second, _ = scanning.ensure_match_task(other, self.sections["main.ch3"])
+
+        subject = matching.IdentityScanSource().next_subject()
+        self.assertEqual(subject.key, f"identity-task:{second.pk}")
+
+    def test_the_scan_yields_to_gather_info(self):
+        """
+        Not "after you" but "not while you have anything outstanding at all": a
+        slice is a model call long, so a scan squeezed in between two gather
+        phases still delays the work somebody is waiting on.
+        """
+        self.a_scan()
+        self.assertEqual(
+            matching.IdentityScanSource().yields_to(), ("gather-info",)
+        )
+
+        class Busy(gather.GatherInfoSource):
+            def next_subject(self):
+                return mock.Mock(key="job:1")
+
+        source, subject = choose([Busy(), matching.IdentityScanSource()])
+        self.assertEqual(source.name, "gather-info")
+
+
+class ScanFingerprintTests(ScanSourceTestCase):
+    def test_building_a_dossier_moves_the_fingerprint(self):
+        # The designed tuple -- phase and two cursor lengths -- had no term that
+        # this moves, so the watchdog would have abandoned the scan.
+        bare = factories.make_identity(name="Nobody", qid="Q5", facet=self.facet)
+        factories.make_finding(
+            self.sections["main.ch1"], self.facet, name="Nobody", identity=bare
+        )
+        task, _ = scanning.ensure_match_task(bare, self.sections["main.ch1"])
+        subject = matching.IdentityScan(task)
+
+        before = subject.fingerprint()
+        asked = Asked(answer="A briefing.")
+        with mock.patch.object(answering, "answer_question", asked.question_asked):
+            outcome = subject.run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertNotEqual(before, self.subject_for(task).fingerprint())
+
+    def test_comparing_moves_the_fingerprint(self):
+        """
+        The term that catches this is the count of candidates still at triage. A
+        comparison moves a row out of it and nothing else in the tuple notices.
+        """
+        task = self.a_scan()
+        context = self.a_context()
+        factories.make_candidate(self.identity, context, triage_probability=0.8)
+
+        subject = self.subject_for(task)
+        before = subject.fingerprint()
+
+        asked = Asked(
+            fields={
+                "same_entity": True,
+                "probability": 0.9,
+                "reasoning": "They agree.",
+                "decisive_quotes": [],
+            }
+        )
+        with mock.patch.object(answering, "answer_object", asked.object_asked):
+            outcome = subject.run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertNotEqual(before, self.subject_for(task).fingerprint())
+
+    def test_triaging_moves_the_fingerprint(self):
+        task = self.a_scan()
+        context = self.a_context()
+        BackgroundJob.objects.create(of_task=task, in_section=context.in_section)
+
+        subject = self.subject_for(task)
+        before = subject.fingerprint()
+
+        asked = Asked(probabilities={f"c{context.pk}": 0.9})
+        with mock.patch.object(answering, "decide", asked.decided):
+            outcome = subject.run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertNotEqual(before, self.subject_for(task).fingerprint())
+
+    def test_expanding_the_frontier_moves_the_fingerprint(self):
+        task = self.a_scan()
+        for path_full in self.sections:
+            self.a_context(path_full, name=f"Someone in {path_full}")
+        subject = self.subject_for(task)
+        before = subject.fingerprint()
+        self.assertEqual(subject.run(), Outcome.WORKED)
+        self.assertNotEqual(before, self.subject_for(task).fingerprint())
+
+
+class ScanSliceTests(ScanSourceTestCase):
+    def test_the_dossier_comes_before_anything_else(self):
+        bare = factories.make_identity(name="Nobody", qid="Q5", facet=self.facet)
+        factories.make_finding(
+            self.sections["main.ch1"], self.facet, name="Nobody", identity=bare
+        )
+        task, _ = scanning.ensure_match_task(bare, self.sections["main.ch1"])
+        self.assertEqual(task.get_match_identity_obj().phase, "build_dossier")
+
+        asked = Asked(answer="A briefing.")
+        with mock.patch.object(answering, "answer_question", asked.question_asked):
+            matching.IdentityScan(task).run()
+
+        task.refresh_from_db()
+        payload = task.get_match_identity_obj()
+        self.assertEqual(payload.phase, "scanning")
+        self.assertFalse(payload.force)
+
+    def test_a_dossier_with_nothing_behind_it_goes_dormant_rather_than_deferring(self):
+        # Asking again in five minutes will not conjure a Wikipedia article or a
+        # linked chapter. Dormant, with the reason where a person can read it.
+        bare = factories.make_identity(name="Nobody", qid="Q5", facet=self.facet)
+        task, _ = scanning.ensure_match_task(bare, self.sections["main.ch1"])
+        outcome = matching.IdentityScan(task).run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        task.refresh_from_db()
+        payload = task.get_match_identity_obj()
+        self.assertEqual(payload.phase, "dormant")
+        self.assertIn("Nothing known about", payload.note)
+
+    def test_comparing_comes_before_triaging_more(self):
+        """
+        Deliberately not the cheapest-first order: a readable proposal in front
+        of the user after two ticks beats a complete triage nobody has seen.
+        """
+        task = self.a_scan()
+        waiting = self.a_context(name="Waiting")
+        factories.make_candidate(self.identity, waiting, triage_probability=0.8)
+        # And a section full of untriaged contexts, which must NOT be touched.
+        BackgroundJob.objects.create(
+            of_task=task, in_section=self.sections["main.ch3"]
+        )
+        self.a_context("main.ch3", name="Untriaged")
+
+        asked = Asked(
+            fields={
+                "same_entity": True,
+                "probability": 0.9,
+                "reasoning": "They agree.",
+                "decisive_quotes": [],
+            }
+        )
+        with mock.patch.object(answering, "answer_object", asked.object_asked):
+            self.subject_for(task).run()
+
+        self.assertEqual(asked.calls, 1)
+        self.assertEqual(
+            FindingCandidate.objects.filter(
+                stage=FindingCandidate.Stage.COMPARED
+            ).count(),
+            1,
+        )
+
+    def test_a_refused_triage_defers_and_keeps_its_batch(self):
+        task = self.a_scan()
+        context = self.a_context()
+        job = BackgroundJob.objects.create(
+            of_task=task, in_section=context.in_section
+        )
+
+        with mock.patch.object(
+            answering, "decide", side_effect=RuntimeError("the provider said no")
+        ):
+            outcome = self.subject_for(task).run()
+
+        self.assertEqual(outcome, Outcome.DEFERRED)
+        job.refresh_from_db()
+        # Seeded, and not drained: the context is still owed an answer.
+        self.assertEqual(job.match_identity_status["remaining_context_ids"], [context.pk])
+        self.assertFalse(FindingCandidate.objects.exists())
+
+        task.refresh_from_db()
+        payload = task.get_match_identity_obj()
+        self.assertIsNotNone(payload.retry_not_before)
+        self.assertIn("the provider said no", payload.note)
+
+    def test_a_deferred_scan_is_then_left_alone_for_a_while(self):
+        # The loop has no clock, so without this the same batch would be asked
+        # about again on the very next tick.
+        task = self.a_scan()
+        context = self.a_context()
+        BackgroundJob.objects.create(of_task=task, in_section=context.in_section)
+        with mock.patch.object(
+            answering, "decide", side_effect=RuntimeError("no")
+        ):
+            self.subject_for(task).run()
+        self.assertIsNone(matching.IdentityScanSource().next_subject())
+
+    def test_an_undecided_context_stays_on_the_cursor(self):
+        """Dropping it would silently lose a chapter."""
+        task = self.a_scan()
+        answered = self.a_context(name="Answered")
+        refused = self.a_context(name="Refused")
+        job = BackgroundJob.objects.create(
+            of_task=task, in_section=self.sections["main.ch2"]
+        )
+
+        asked = Asked(probabilities={f"c{answered.pk}": 0.9})
+        with mock.patch.object(answering, "decide", asked.decided):
+            self.subject_for(task).run()
+
+        job.refresh_from_db()
+        self.assertEqual(
+            job.match_identity_status["remaining_context_ids"], [refused.pk]
+        )
+        self.assertIsNone(job.finished_at)
+
+    def test_a_section_whose_contexts_are_all_settled_is_finished(self):
+        task = self.a_scan()
+        context = self.a_context()
+        job = BackgroundJob.objects.create(
+            of_task=task, in_section=self.sections["main.ch2"]
+        )
+        asked = Asked(probabilities={f"c{context.pk}": 0.9})
+        with mock.patch.object(answering, "decide", asked.decided):
+            self.subject_for(task).run()
+        job.refresh_from_db()
+        self.assertEqual(job.match_identity_status["remaining_context_ids"], [])
+        self.assertIsNotNone(job.finished_at)
+
+    def test_an_exhausted_frontier_goes_dormant_with_a_note(self):
+        task = self.a_scan()
+        payload = task.get_match_identity_obj()
+        payload.frontier.exhausted = True
+        task.set_match_identity_obj(payload)
+        task.save()
+
+        outcome = self.subject_for(task).run()
+        self.assertEqual(outcome, Outcome.WORKED)
+        task.refresh_from_db()
+        payload = task.get_match_identity_obj()
+        self.assertEqual(payload.phase, "dormant")
+        self.assertIn("linked to this identity", payload.note)
+
+    def test_every_slice_stamps_the_fairness_column(self):
+        task = self.a_scan()
+        payload = task.get_match_identity_obj()
+        payload.frontier.exhausted = True
+        task.set_match_identity_obj(payload)
+        task.save()
+        self.assertIsNone(task.last_sliced_at)
+
+        self.subject_for(task).run()
+        task.refresh_from_db()
+        self.assertIsNotNone(task.last_sliced_at)
+
+    def test_it_is_stamped_even_when_the_slice_failed(self):
+        # Otherwise one sick identity starves every other one.
+        task = self.a_scan()
+        context = self.a_context()
+        BackgroundJob.objects.create(of_task=task, in_section=context.in_section)
+        with mock.patch.object(
+            answering, "decide", side_effect=RuntimeError("no")
+        ):
+            self.subject_for(task).run()
+        task.refresh_from_db()
+        self.assertIsNotNone(task.last_sliced_at)
+
+
+class ScanGivingUpTests(ScanSourceTestCase):
+    def test_giving_up_parks_the_task_and_touches_no_job(self):
+        """
+        A scan's slices are the task's, and its batch spans several jobs, so no
+        job was given up on -- the task stopped asking. `stopped_reason` could
+        not express this even if it were set.
+        """
+        task = self.a_scan()
+        job = BackgroundJob.objects.create(
+            of_task=task, in_section=self.sections["main.ch2"]
+        )
+
+        self.subject_for(task).give_up("no_progress")
+
+        task.refresh_from_db()
+        payload = task.get_match_identity_obj()
+        self.assertEqual(payload.phase, "dormant")
+        self.assertIn("no progress three slices running", payload.note)
+
+        job.refresh_from_db()
+        self.assertIsNone(job.stopped_reason)
+
+    def test_a_parked_task_is_still_there_to_be_woken(self):
+        task = self.a_scan()
+        self.subject_for(task).give_up("no_progress")
+        self.assertTrue(BackgroundTask.objects.filter(pk=task.pk).exists())
+
+        woken, _ = scanning.ensure_match_task(
+            self.identity, self.sections["main.ch4"]
+        )
+        self.assertEqual(woken.pk, task.pk)
+        self.assertNotEqual(woken.get_match_identity_obj().phase, "dormant")
+
+    def test_resuming_too_often_parks_it(self):
+        task = self.a_scan()
+        subject = self.subject_for(task)
+        for _ in range(3):
+            self.assertTrue(subject.note_resumed())
+        self.assertFalse(subject.note_resumed())
+
+        task.refresh_from_db()
+        self.assertEqual(task.get_match_identity_obj().phase, "dormant")
+
+
+class GatherSourceTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.book = factories.make_book(sections=2)
+        cls.root = cls.book.sections.get(path_full="main")
+
+    def test_no_phase_is_implemented_yet_so_nothing_is_offered(self):
+        """
+        The honest state of §14 step 5. A job whose phase this runner cannot walk
+        is left queued -- which is what it is -- rather than offered and failed,
+        which would burn three attempts and then advance the job past work nobody
+        did.
+        """
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        self.assertTrue(BackgroundJob.objects.exists())
+        self.assertEqual(gather.PHASES, {})
+        self.assertIsNone(gather.GatherInfoSource().next_subject())
+
+    def test_a_job_at_an_implemented_phase_is_offered(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: "finished"}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            self.assertIsNotNone(subject)
+            self.assertTrue(subject.key.startswith("job:"))
+
+    def test_a_slice_advances_the_phase_and_releases_the_grip(self):
+        task, _ = create_gather_info_task(
+            self.root,
+            needs(content_essentials=["digest"], content_facets=["people"]),
+        )
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: "finished"}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            self.assertEqual(subject.run(), Outcome.WORKED)
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertEqual(job.gather_info_status["phase"], "blocks_find_facets")
+        self.assertIsNone(job.started_at)
+        self.assertIsNone(job.stopped_at)
+
+    def test_an_unfinished_slice_keeps_the_phase_and_lets_go(self):
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: "not_finished"}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            subject.run()
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertEqual(job.gather_info_status["phase"], "blocks_summarize")
+        # Started and stopped: a thread had it and gave it back, more work owing.
+        self.assertIsNotNone(job.started_at)
+        self.assertIsNotNone(job.stopped_at)
+
+    def test_a_failing_slice_lets_go_of_the_grip(self):
+        # Otherwise the pane shows the job as running for ever.
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+
+        def explode(section, job):
+            raise RuntimeError("the model said no")
+
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": explode}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            with self.assertRaises(RuntimeError):
+                subject.run()
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertIsNotNone(job.started_at)
+        self.assertIsNotNone(job.stopped_at)
+
+    def test_a_job_with_no_section_is_finished_rather_than_picked_for_ever(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        job = task.jobs.first()
+        job.in_section = None
+        job.save(update_fields=["in_section"])
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        self.assertEqual(subject.run(), Outcome.NOTHING)
+        job.refresh_from_db()
+        self.assertIsNotNone(job.finished_at)
+
+    def test_giving_up_on_a_job_writes_the_reason(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        subject = gather.GatherInfoJob(task.jobs.first())
+        subject.give_up(BackgroundJob.StopReason.NO_PROGRESS)
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertEqual(job.stopped_reason, "no_progress")
+        self.assertIsNotNone(job.stopped_at)
+
+    def test_an_abandoned_job_is_not_offered_again(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        for job in task.jobs.all():
+            gather.GatherInfoJob(job).give_up(BackgroundJob.StopReason.NO_PROGRESS)
+
+        with mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            self.assertIsNone(gather.GatherInfoSource().next_subject())
+
+    def test_resuming_too_often_abandons_the_job(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        subject = gather.GatherInfoJob(task.jobs.first())
+        for _ in range(3):
+            self.assertTrue(subject.note_resumed())
+        self.assertFalse(subject.note_resumed())
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertEqual(job.stopped_reason, "resume_limit")
+
+    def test_a_finished_task_is_deleted_and_a_scan_beside_it_is_not(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        facet = factories.make_facet()
+        identity = factories.make_identity(facet=facet)
+        scan = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.MATCH_IDENTITY,
+            for_identity=identity,
+            in_book=self.book,
+        )
+
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: "finished"}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            source = gather.GatherInfoSource()
+            while True:
+                subject = source.next_subject()
+                if subject is None:
+                    break
+                subject.run()
+
+        self.assertFalse(BackgroundTask.objects.filter(pk=task.pk).exists())
+        self.assertTrue(BackgroundTask.objects.filter(pk=scan.pk).exists())

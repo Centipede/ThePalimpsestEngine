@@ -29,13 +29,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 
+from service import answering
 from study.models import Conversation, ConversationRef, ConversationTurn
 from study.serializers import (
     ConversationRefSerializer,
     ConversationSerializer,
     ConversationTurnSerializer,
 )
-from study.tools import answering, summaries
+from study.tools import summaries
 
 #: What a reader is told when this container has no provider key. One sentence
 #: per operation, because "needs a model" and "is not migrated" are different

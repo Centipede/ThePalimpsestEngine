@@ -206,9 +206,22 @@ class Runner:
                 logger.info("runner: advisory lock taken; this is the only runner.")
 
         path = self.config.heartbeat_path()
-        if heartbeat.is_stale(path, self.config.heartbeat_stale_seconds):
+        if self.ticks == 1:
+            # **Claim the file before judging it.** The heartbeat outlives the
+            # process -- it is on a named volume, which is the whole point of it,
+            # since the api container reads it to answer /api/health/ -- so the
+            # file a starting runner finds was written by the *previous* one. Any
+            # downtime longer than the staleness window then looks to a fresh
+            # process like a tick of its own that hung, and it exits 4 before
+            # doing anything; the restart policy brings up another, which reads
+            # the same file and exits 4 as well. A runner that can never start
+            # after being stopped overnight, and whose log says a tick hung when
+            # no tick ever ran.
+            heartbeat.write(path)
+        elif heartbeat.is_stale(path, self.config.heartbeat_stale_seconds):
             raise SystemExit(EXIT_HEARTBEAT_STALE)
-        heartbeat.write(path)
+        else:
+            heartbeat.write(path)
 
         if self.budget.exhausted():
             return False

@@ -7,7 +7,7 @@ call a language model: continuing a conversation, condensing its context, and
 writing the two captions for a turn.
 
 For the second half the provider is stubbed and the key is a setting rather than
-the machine's; see study/tests/provider.py for why both matter. Nothing here
+the machine's; see service/tests/provider.py for why both matter. Nothing here
 talks to a network.
 """
 
@@ -19,7 +19,7 @@ from rest_framework.test import APIClient, APITestCase
 
 from study.models import Conversation, ConversationTurn
 from study.tests import factories
-from study.tests.provider import Asked, NoProviderCalls, WITH_KEY
+from service.tests.provider import Asked, NoProviderCalls, WITH_KEY
 from vault.tests import factories as library
 
 #: Where the views reach the provider from. Patching it here rather than in
@@ -482,7 +482,7 @@ class SummarizeTurnTests(ConversationTestCase):
         half-written caption would be worse than none -- the reader could not
         tell by eye which field was the model's and which was their own.
         """
-        from study.tools import answering as answering_module
+        from service import answering as answering_module
 
         def refuse(*args, **kwargs):
             raise answering_module.AnswerNotUnderstood("not JSON: 'sorry!'")

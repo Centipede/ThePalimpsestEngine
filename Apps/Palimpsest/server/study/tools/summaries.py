@@ -19,7 +19,7 @@ They live here rather than in a view because they are the part worth reading,
 testing and tuning, and a view should be about requests.
 """
 
-from study.tools import answering
+from service import answering
 
 #: How a turn's two summaries differ, told to the model as a standing
 #: instruction. A note is for the eye scanning a folded conversation; a summary

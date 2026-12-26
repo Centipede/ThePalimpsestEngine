@@ -104,6 +104,29 @@ class BackgroundTask(models.Model):
         force: bool = False
         note: Optional[str] = None  # why a dormant task went dormant
 
+        # The runner's own bookkeeping, added December 2026 and deliberately
+        # keys rather than columns -- phase B forbids DDL from this side, and
+        # neither of these is a fact about the scan so much as about the
+        # process walking it.
+        #
+        # `retry_not_before` is set when a slice could not do its work and
+        # consumed nothing: a refused triage call leaves the whole batch on the
+        # cursor, and the loop has no clock to space the retries out with.
+        # `resumes` counts how many times a fresh process has claimed this task
+        # first, which is what bounds a crash loop -- the spend ceiling lives in
+        # process memory, so every restart would otherwise hand it a new budget.
+        # A string, and NOT a datetime, on purpose. The runner's poll excludes a
+        # task whose retry time has not come with
+        # `match_identity__retry_not_before__gt=<now>`, which is a **string**
+        # comparison inside the JSON column -- and pydantic renders a UTC
+        # datetime as '...Z' where Python's own isoformat() renders '...+00:00'.
+        # Two spellings of one instant, compared as text, is a bug that would
+        # show up as a scan that resumes early or late by an amount nobody can
+        # account for. Both sides use isoformat(), and this field keeps whatever
+        # it is given.
+        retry_not_before: Optional[str] = None
+        resumes: int = 0
+
     goal = models.CharField(max_length=50, choices=Goal.choices)
     title = models.CharField(
         max_length=200, null=True, blank=True, help_text="Optional title for the task"
@@ -211,6 +234,11 @@ class BackgroundJob(models.Model):
         remaining_blocks: Optional[List[str]] = None  # LSContent.path_id
         # 'down:<path_full>' / 'up:<path_full>' -> failures
         pyramid_attempts: Optional[Dict[str, int]] = None
+
+        # How many times a freshly started runner has claimed this job first.
+        # Absent means none, which is what the old worker's rows say and is
+        # true of them. See TaskMatchIdentity.resumes for why it is counted.
+        resumes: int = 0
 
     class JobMatchIdentityStatus(BaseModel):
         """

@@ -14,9 +14,23 @@ wrong. So the threshold has to clear a whole idle period plus a whole slice, and
 it is checked here rather than discovered at three in the morning.
 """
 
+import os
 from dataclasses import dataclass
 
 from service import env
+
+#: The slice sources a runner uses when the environment names none, highest
+#: priority first. Gather-info leads because it is always something a person
+#: pressed a button for and is waiting on; the identity scan also yields to it
+#: outright, which `vault/runner/matching.py` explains.
+#:
+#: Set PALIMPSEST_RUNNER_SOURCES to override, or to the empty string for a runner
+#: that polls nothing -- which is a useful way to bring the container up and watch
+#: the lock and the heartbeat without any work being taken.
+DEFAULT_SOURCES = (
+    "vault.runner.gather.source",
+    "vault.runner.matching.source",
+)
 
 #: Where the heartbeat file lives. A volume shared read-only with `api`, so
 #: /api/health/ can report when the runner last ticked -- the one place a person
@@ -59,9 +73,7 @@ class RunnerConfig:
     #: How many times one subject may be resumed after the process died on it.
     max_resumes: int
 
-    #: Dotted paths to slice-source factories, highest priority first. Empty is
-    #: the normal state of this repository today: nothing here can generate
-    #: anything yet, so a runner with no sources idles honestly.
+    #: Dotted paths to slice-source factories, highest priority first.
     sources: tuple
 
     #: Directory for the heartbeat file.
@@ -98,6 +110,21 @@ class RunnerConfig:
         return self
 
 
+def _sources():
+    """
+    The configured slice sources, or the defaults.
+
+    **Set-but-empty means none**, which is why this does not use
+    `env.comma_list`'s own default: that treats an empty value as absent, which
+    is right for a host list and wrong here. `PALIMPSEST_RUNNER_SOURCES=` is a
+    deliberate instruction to poll nothing, and the runner should obey it rather
+    than quietly start work.
+    """
+    if "PALIMPSEST_RUNNER_SOURCES" in os.environ:
+        return tuple(env.comma_list("PALIMPSEST_RUNNER_SOURCES"))
+    return DEFAULT_SOURCES
+
+
 def from_environment():
     """The configuration this container was started with."""
     return RunnerConfig(
@@ -109,6 +136,6 @@ def from_environment():
         model_calls_per_hour=env.number("PALIMPSEST_RUNNER_MODEL_CALLS_PER_HOUR", 120),
         max_no_progress=env.number("PALIMPSEST_RUNNER_MAX_NO_PROGRESS", 3),
         max_resumes=env.number("PALIMPSEST_RUNNER_MAX_RESUMES", 3),
-        sources=tuple(env.comma_list("PALIMPSEST_RUNNER_SOURCES")),
+        sources=_sources(),
         run_dir=env.text("PALIMPSEST_RUNNER_RUN_DIR", default=DEFAULT_RUN_DIR),
     )

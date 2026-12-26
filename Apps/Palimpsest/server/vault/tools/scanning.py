@@ -67,7 +67,16 @@ def candidate_contexts_in_section(section, identity):
     )
 
 
-def _corpus_is_stale(identity, current_count):
+def corpus_is_stale(identity, current_count):
+    """
+    True once enough new occurrences have been accepted that the corpus briefing
+    is behind.
+
+    Public and here rather than in the generating half, because both halves ask
+    it and it is arithmetic over a JSON field: `ensure_match_task` needs it to
+    decide whether a woken task owes a dossier pass, and `build_dossier` needs it
+    to decide whether to make one.
+    """
     previous = (identity.dossier_info or {}).get("corpus_occurrence_count") or 0
     if not previous:
         return True
@@ -87,7 +96,7 @@ def _needs_dossier(identity, force):
         force
         or not identity.dossier_built_at
         or not identity.dossier_text()
-        or _corpus_is_stale(identity, identity.linked_occurrences().count())
+        or corpus_is_stale(identity, identity.linked_occurrences().count())
     )
 
 

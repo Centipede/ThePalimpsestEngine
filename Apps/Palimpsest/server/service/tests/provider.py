@@ -1,5 +1,11 @@
 """
-How the study tests talk about a language model, and how they never talk to one.
+How the tests talk about a language model, and how they never talk to one.
+
+**Below both apps, like the module it is about.** It began in `study/tests/`,
+because the reader's dialogue was the first thing to ask a model anything; the
+library's identity scan asks the same module now, and a vault test importing a
+study test helper would put the dependency arrow the wrong way round in the one
+place nobody greps.
 
 **No test in this repository may reach a provider.** A test run that does costs
 money, needs a network, and answers differently every time; worse, it passes or
@@ -18,14 +24,15 @@ So three pieces, and every study test that touches this surface uses them:
     test that forgets to stub an answer fails loudly and instantly rather than
     quietly spending a request.
   * `Asked` -- what a stubbed answer recorded: what it was handed, and what it
-    gave back.
+    gave back. One object for every shape of call, so a test reads
+    `self.asked.prompt` whichever one it exercised.
 """
 
 from unittest import mock
 
 from django.test import override_settings
 
-from study.tools import answering
+from service import answering
 
 #: No provider configured: the ordinary state of a checkout nobody gave a key to,
 #: and what every "says what it needs" test is about.
@@ -54,7 +61,7 @@ class NoProviderCalls:
             "_client",
             side_effect=AssertionError(
                 "A test tried to reach a language model. Stub the answer: see "
-                "study/tests/provider.py."
+                "service/tests/provider.py."
             ),
         )
         patcher.start()
@@ -69,9 +76,13 @@ class Asked:
     test reads `self.asked.prompt` whichever endpoint it exercised.
     """
 
-    def __init__(self, answer="The harbour is **quiet**.", fields=None):
+    def __init__(self, answer="The harbour is **quiet**.", fields=None,
+                 probabilities=None):
         self.answer = answer
         self.fields = fields or {}
+        self.probabilities = probabilities or {}
+        self.questions = None
+        self.cache_key = None
         self.prompt = None
         self.question = None
         self.instruction = None
@@ -109,3 +120,44 @@ class Asked:
         self.model = model
         self.calls += 1
         return {key: self.fields.get(key, f"a {key}") for key in fields}
+
+    def object_asked(self, prompt, instruction, properties, model=None, name="answer"):
+        """
+        Stands in for `answer_object`.
+
+        `fields` is the answer this stub gives; anything in `properties` it does
+        not carry comes back as a value of the right *type*, so a test that only
+        cares about one key need not spell out the rest.
+        """
+        self.prompt = prompt
+        self.instruction = instruction
+        self.model = model
+        self.calls += 1
+        empties = {"boolean": False, "number": 0.0, "array": [], "string": ""}
+        return {
+            key: self.fields.get(key, empties.get(spec.get("type"), ""))
+            for key, spec in properties.items()
+        }
+
+    def decided(self, subject, questions, model=None, cache_key=None):
+        """
+        Stands in for `decide`.
+
+        `probabilities` is keyed by question name. A name it does not carry is
+        returned as **unanswered**, not as a zero -- which is the distinction the
+        real one is careful about and the one a caller most needs to be tested
+        against.
+        """
+        self.prompt = subject
+        self.model = model
+        self.cache_key = cache_key
+        self.questions = list(questions)
+        self.calls += 1
+        answered, unanswered = {}, []
+        for question in self.questions:
+            name = question["name"]
+            if name in self.probabilities:
+                answered[name] = self.probabilities[name]
+            else:
+                unanswered.append(name)
+        return answered, unanswered

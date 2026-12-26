@@ -200,3 +200,84 @@ def create_gather_info_task(section, needs, force=False):
             job.save()
 
     return task, None
+
+
+def next_phase_after(job, current_phase):
+    """The phase after `current_phase` in this task's plan, or None."""
+    phases = job.of_task.gather_info.get("estimated_phases", [])
+    if not phases:
+        logger.error("gather-info: task %s has no estimated_phases", job.of_task_id)
+        return None
+    try:
+        index = phases.index(current_phase)
+    except ValueError:
+        logger.error(
+            "gather-info: phase %r is not in %s for task %s",
+            current_phase,
+            phases,
+            job.of_task_id,
+        )
+        return None
+    if index + 1 < len(phases):
+        return phases[index + 1]
+    return None
+
+
+def reset_job_to(job, phase):
+    """
+    Point a job at `phase` with empty cursors and no grip on it.
+
+    The cursors go back to None rather than to [], because None means "not yet
+    seeded" and [] means "done" -- the seeding is lazy so that a job can be
+    created before anyone has counted the work in its section.
+    """
+    job.gather_info_status["phase"] = phase
+    job.gather_info_status["remaining_blocks"] = None
+    job.gather_info_status["remaining_facets"] = None
+    job.gather_info_status["pyramid_attempts"] = None
+    job.started_at = None
+    job.stopped_at = None
+    job.save()
+
+
+def advance_phase(job):
+    """
+    Move a job to its next applicable phase, or finish it.
+
+    A phase another job of this task does on behalf of all of them is skipped
+    here rather than making every job spend a tick discovering it has nothing to
+    do -- on a large book that is the difference between minutes and an hour.
+    """
+    phase = job.gather_info_status.get("phase")
+    following = next_phase_after(job, phase)
+    while following and not phase_applies(job, following):
+        following = next_phase_after(job, following)
+
+    if following:
+        reset_job_to(job, following)
+        return following
+
+    job.finished_at = timezone.now()
+    job.started_at = None
+    job.stopped_at = None
+    job.save()
+    return None
+
+
+def delete_task_if_finished(task):
+    """
+    A gather-info task is its own progress record and is thrown away once there
+    is no work left in it. The durable record of what was done is the processing
+    manifest, which is why losing the task loses nothing.
+
+    **Only gather-info.** A match-identity task goes dormant and waits to be
+    woken; deleting it would take the dossier's bookkeeping and the frontier with
+    it.
+    """
+    if task.goal != BackgroundTask.Goal.GATHER_INFO:
+        return False
+    if task.jobs.filter(finished_at__isnull=True).exists():
+        return False
+    logger.info("gather-info: task %s is finished; deleting it and its jobs.", task.pk)
+    task.delete()
+    return True

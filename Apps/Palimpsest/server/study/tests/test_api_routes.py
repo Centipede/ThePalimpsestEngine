@@ -18,7 +18,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient, APITestCase
 
 from study.tests import factories
-from study.tests.provider import NoProviderCalls, WITHOUT_KEY
+from service.tests.provider import NoProviderCalls, WITHOUT_KEY
 
 
 class RoutesTestCase(NoProviderCalls, APITestCase):

@@ -21,12 +21,18 @@ that do not need a container:
 
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 from django.db import connections
 from django.test import TransactionTestCase
 
 from service.runner import heartbeat, lock
-from service.runner.loop import EXIT_LOCK_LOST, EXIT_STOPPED, Runner
+from service.runner.loop import (
+    EXIT_HEARTBEAT_STALE,
+    EXIT_LOCK_LOST,
+    EXIT_STOPPED,
+    Runner,
+)
 from service.runner.sources import Outcome, SliceSource, Subject
 from service.tests.test_runner_parts import a_config
 
@@ -175,6 +181,37 @@ class TickTests(RunnerTestCase):
         moment, age = heartbeat.read(self.config.heartbeat_path())
         self.assertIsNotNone(moment)
         self.assertLess(age, 5)
+
+    def test_a_heartbeat_left_by_the_last_runner_does_not_kill_this_one(self):
+        """
+        The heartbeat outlives the process -- it is on a named volume so that the
+        api container can read it -- so the file a starting runner finds was
+        written by the previous one. Judging it before claiming it means any
+        downtime longer than the staleness window stops the runner from ever
+        starting again: it exits 4, and so does every process the restart policy
+        puts in its place, each logging that a tick hung when none ever ran.
+        """
+        heartbeat.write(
+            self.config.heartbeat_path(),
+            now=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        runner = self.a_runner(_Recorder())
+        self.assertTrue(runner.tick())
+        _, age = heartbeat.read(self.config.heartbeat_path())
+        self.assertLess(age, 5)
+
+    def test_a_tick_that_hung_is_still_caught_on_the_next_one(self):
+        # The first tick claims the file; from then on it is this process's own
+        # and the watchdog means what it says.
+        runner = self.a_runner(_Recorder())
+        runner.tick()
+        heartbeat.write(
+            self.config.heartbeat_path(),
+            now=datetime.now(timezone.utc) - timedelta(hours=3),
+        )
+        with self.assertRaises(SystemExit) as stopping:
+            runner.tick()
+        self.assertEqual(stopping.exception.code, EXIT_HEARTBEAT_STALE)
 
     def test_work_done_means_do_not_sleep(self):
         self.assertTrue(self.a_runner(_Recorder()).tick())

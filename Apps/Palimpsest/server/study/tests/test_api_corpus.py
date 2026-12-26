@@ -9,7 +9,7 @@ model saw is traceable back to the **books it came from**, and that a backend
 with no provider key still answers the way it did before any of this existed.
 
 The provider is stubbed throughout and the key is a setting, not the machine's:
-see study/tests/provider.py for why both matter. Nothing here talks to a network.
+see service/tests/provider.py for why both matter. Nothing here talks to a network.
 """
 
 from unittest import mock
@@ -19,7 +19,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient, APITestCase
 
 from study.models import Conversation, QuestionAnswer, StudyNote
-from study.tests.provider import Asked, NoProviderCalls, WITH_KEY, WITHOUT_KEY
+from service.tests.provider import Asked, NoProviderCalls, WITH_KEY, WITHOUT_KEY
 from vault.tests import factories as library
 
 

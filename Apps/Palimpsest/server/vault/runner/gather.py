@@ -1,0 +1,244 @@
+"""
+The gather-info slice source: one phase of one section's job per slice.
+
+The highest-priority source, because a gather run is always something a person
+pressed a button for and is waiting on.
+
+**Only phases that exist are offered.** `IMPLEMENTED_PHASES` is the set this
+runner can actually walk, and `next_subject()` filters on it. A job whose phase is
+not in it is left alone -- queued, which is exactly what it is: queued for a
+runner that can do that phase. The alternative, offering it and failing, would
+burn three attempts and then advance the job past work nobody did, which reads in
+the pane as a finished section that is not finished.
+
+That set grows one entry at a time as §14's step 5 lands. It is empty today, so
+this source offers nothing and a gather-info task sits in the pane with every job
+queued -- visibly waiting, which is the truth and is better than either a lie or a
+501 on the button that asked for it.
+
+**The grip on a job is `started_at` without `stopped_at`.** That is what the pane
+reads as running, and releasing it is what stopping means. So a slice stamps
+`started_at` and clears `stopped_at` when it takes the job, and stamps
+`stopped_at` again when it hands it back unfinished.
+"""
+
+import logging
+
+from django.utils import timezone
+
+from service.runner.sources import Outcome, SliceSource, Subject
+from vault.models import BackgroundJob, BackgroundTask
+from vault.tools import scheduling
+from vault.tools.pyramid import PyramidWalk
+
+logger = logging.getLogger(__name__)
+
+#: The phases this runner can walk: phase name -> the function that walks one
+#: slice of it, `(section, job) -> "finished" | "not_finished"`.
+#:
+#: Empty. The generating half is §14 step 5 and is not built; each entry goes in
+#: when its counterpart in `vault/tools/generating/` does. The six names are the
+#: `JobGatherInfoStatus.phase` values:
+#:
+#:   blocks_summarize, blocks_find_facets, section_cluster_findings,
+#:   section_find_facets, section_essentials, section_essentials_pyramid
+PHASES = {}
+
+#: Derived, so that there is one list and not two to keep in step.
+IMPLEMENTED_PHASES = frozenset(PHASES)
+
+#: Attempts one step of one phase gets within a single run before it is skipped.
+#: The manifest flag stays unset, so a later run picks the step up again -- which
+#: is why skipping is the right answer and failing the job is not.
+MAX_STEP_ATTEMPTS = 3
+
+
+class GatherInfoJob(Subject):
+    """One job of a gather-info task: one section, at one phase."""
+
+    def __init__(self, job):
+        self.job = job
+        self.key = f"job:{job.pk}"
+
+    # --- what the loop asks --------------------------------------------------
+
+    def fingerprint(self):
+        """
+        Phase, both cursors, the attempt total -- and the pyramid's next step.
+
+        That last term is not decoration. A pyramid down step writes a digest and
+        changes nothing in the cursor, because the itinerary is recomputed from
+        the live tree every tick by design; without a term the pyramid moves, the
+        no-progress watchdog stops the phase on its third step every time, and
+        the symptom looks like a stuck job rather than a wrong watchdog.
+        """
+        status = self.job.gather_info_status or {}
+        attempts = status.get("pyramid_attempts") or {}
+        return (
+            status.get("phase"),
+            len(status.get("remaining_facets") or []),
+            len(status.get("remaining_blocks") or []),
+            sum(attempts.values()),
+            self._pyramid_step(),
+        )
+
+    def _pyramid_step(self):
+        """
+        The pyramid's next step, or None when this job is not in that phase.
+
+        Asked of the live tree, like the phase itself does. It is one query, and
+        only in the one phase where it is the only thing that moves.
+        """
+        status = self.job.gather_info_status or {}
+        if status.get("phase") != scheduling.PYRAMID_PHASE:
+            return None
+        if self.job.in_section is None:
+            return None
+        task_info = self.job.of_task.gather_info or {}
+        walk = PyramidWalk.for_root(
+            self.job.in_section,
+            force=bool(task_info.get("force")),
+            needs=(task_info.get("needs", {}).get("for_sections", {}) or {}).get(
+                "essentials"
+            ),
+            attempts=status.get("pyramid_attempts") or {},
+        )
+        return walk.report().get("next_step")
+
+    def run(self):
+        """
+        One phase slice. WORKED unless there was nothing here to do.
+
+        The phase function says `finished` when this section has no more of this
+        phase owing, which is when the job advances; `not_finished` means the
+        slice did its batch and the next one continues. Either way work was
+        consumed, so the loop takes another slice at once -- a gather run is
+        something somebody is waiting on.
+        """
+        status = self.job.gather_info_status or {}
+        phase = status.get("phase")
+        section = self.job.in_section
+
+        if section is None:
+            # Nothing to do a phase *to*. Finishing it is the only outcome that
+            # terminates: every phase function dereferences the section, so such
+            # a job used to raise, be stamped stopped_at, and be picked again on
+            # every tick for ever -- which also kept its task from ever being
+            # deleted.
+            logger.warning("gather-info: job %s has no section; finishing it.", self.job.pk)
+            self.job.finished_at = timezone.now()
+            self.job.started_at = None
+            self.job.stopped_at = None
+            self.job.save(update_fields=["finished_at", "started_at", "stopped_at"])
+            scheduling.delete_task_if_finished(self.job.of_task)
+            return Outcome.NOTHING
+
+        walker = PHASES.get(phase)
+        if walker is None:
+            # next_subject() filters on PHASES, so reaching this means the two
+            # disagree -- a bug here, not a missing feature.
+            raise NotImplementedError(
+                f"No implementation for phase {phase!r}; next_subject() and "
+                f"PHASES disagree."
+            )
+
+        self.take()
+        try:
+            outcome = walker(section, self.job)
+        except Exception:
+            # The grip has to be let go even when the slice failed, or the pane
+            # shows this job as running for ever. The attempt itself is the phase
+            # function's own accounting (MAX_STEP_ATTEMPTS), and the loop logs
+            # and declines to call it work.
+            self.release()
+            raise
+
+        if outcome == "finished":
+            following = scheduling.advance_phase(self.job)
+            logger.info(
+                "gather-info: job %s finished %s; %s",
+                self.job.pk,
+                phase,
+                f"now at {following}" if following else "job done",
+            )
+        else:
+            self.release()
+
+        scheduling.delete_task_if_finished(self.job.of_task)
+        return Outcome.WORKED
+
+    def give_up(self, reason):
+        self.job.stopped_reason = reason
+        self.job.stopped_at = timezone.now()
+        self.job.save(update_fields=["stopped_reason", "stopped_at"])
+        scheduling.delete_task_if_finished(self.job.of_task)
+
+    def note_resumed(self):
+        """
+        Count one resume of this job, and refuse past the limit.
+
+        A job that kills the process would otherwise be restarted for ever, and
+        the spend ceiling lives in process memory -- so a crash loop would hand
+        it a fresh budget every time. This is what bounds that.
+
+        The count goes in the existing status JSON, which is not DDL. Written
+        with the key absent meaning zero, so the old worker's rows read as never
+        resumed, which is true.
+        """
+        status = self.job.gather_info_status or {}
+        resumes = int(status.get("resumes") or 0) + 1
+        status["resumes"] = resumes
+        self.job.gather_info_status = status
+        self.job.save(update_fields=["gather_info_status"])
+
+        from service.runner.config import from_environment
+
+        limit = from_environment().max_resumes
+        if resumes > limit:
+            self.give_up(BackgroundJob.StopReason.RESUME_LIMIT)
+            return False
+        return True
+
+    # --- the grip ------------------------------------------------------------
+
+    def take(self):
+        self.job.started_at = timezone.now()
+        self.job.stopped_at = None
+        self.job.stopped_reason = None
+        self.job.save(update_fields=["started_at", "stopped_at", "stopped_reason"])
+
+    def release(self):
+        self.job.stopped_at = timezone.now()
+        self.job.save(update_fields=["stopped_at"])
+
+
+class GatherInfoSource(SliceSource):
+    name = "gather-info"
+
+    def next_subject(self):
+        """
+        The oldest unfinished job at a phase this runner can walk.
+
+        One indexed query, and it runs every tick: `started_at` order is what
+        makes a job already in progress the next one picked, so a task is walked
+        through rather than sampled across.
+        """
+        if not IMPLEMENTED_PHASES:
+            return None
+
+        job = (
+            BackgroundJob.objects.filter(
+                of_task__goal=BackgroundTask.Goal.GATHER_INFO,
+                finished_at__isnull=True,
+                stopped_reason__isnull=True,
+                gather_info_status__phase__in=sorted(IMPLEMENTED_PHASES),
+            )
+            .select_related("of_task", "in_section", "in_section__of_book")
+            .order_by("started_at", "pk")
+            .first()
+        )
+        return GatherInfoJob(job) if job else None
+
+
+def source():
+    return GatherInfoSource()
