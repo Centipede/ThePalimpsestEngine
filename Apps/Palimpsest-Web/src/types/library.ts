@@ -215,6 +215,13 @@ export interface BackgroundTask {
   match_identity: MatchIdentityState | null;
   /** When the runner last took a slice of this task, which for a scan is the whole of "is anything happening". */
   last_sliced_at: string | null;
+  /**
+   * The gather-info phases the server's runner can actually walk. A fact about the server,
+   * sent on every task: while it is empty, a gather-info task's jobs are genuinely queued
+   * and nothing will pick them up, and the panel should say so rather than showing rows
+   * that never start.
+   */
+  implemented_phases: string[];
   jobs: BackgroundJob[];
 }
 

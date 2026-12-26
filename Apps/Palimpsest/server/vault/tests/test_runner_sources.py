@@ -500,6 +500,33 @@ class GatherSourceTests(TestCase):
         self.assertEqual(gather.PHASES, {})
         self.assertIsNone(gather.GatherInfoSource().next_subject())
 
+    def test_it_says_in_the_log_what_it_cannot_walk(self):
+        """
+        Because the alternative was silence, and somebody hit it: a task, eight
+        jobs, and a runner log with nothing in it but "advisory lock taken".
+        """
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        source = gather.GatherInfoSource()
+
+        with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
+            self.assertIsNone(source.next_subject())
+
+        said = "\n".join(logged.output)
+        self.assertIn("queued at phase 'blocks_summarize'", said)
+        self.assertIn("not built", said)
+        self.assertIn("Implemented phases: none", said)
+
+    def test_it_says_so_once_and_not_once_a_tick(self):
+        # A line every twenty seconds for as long as the task exists would be
+        # worse than the silence it replaces.
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        source = gather.GatherInfoSource()
+
+        with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
+            for _ in range(5):
+                source.next_subject()
+        self.assertEqual(len(logged.output), 1)
+
     def test_a_job_at_an_implemented_phase_is_offered(self):
         task, _ = create_gather_info_task(
             self.root, needs(content_essentials=["digest"])

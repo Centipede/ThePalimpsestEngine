@@ -101,6 +101,28 @@ export function describeScan(task: BackgroundTask): string {
 }
 
 /**
+ * Why a gather-info task is sitting still, when it is, or '' when it is not.
+ *
+ * The runner leaves a job at a phase it cannot walk *queued*, which is what it is: failing
+ * it would spend three attempts and then advance it past work nobody did. But a task, eight
+ * jobs and no explanation reads as a broken server, so the panel says it in words.
+ */
+export function describeStalledPhases(task: BackgroundTask): string {
+    if (task.goal !== 'gather-info') return '';
+    const implemented = task.implemented_phases ?? [];
+    const stalled = new Set<string>();
+    for (const job of task.jobs) {
+        if (job.finished_at || job.stopped_reason) continue;
+        const phase = job.gather_info_status?.phase;
+        if (phase && !implemented.includes(phase)) stalled.add(phase);
+    }
+    if (stalled.size === 0) return '';
+    const phases = [...stalled].sort().join(', ');
+    return `Queued, and waiting: this server cannot run ${phases} yet. `
+        + 'Nothing is lost and nothing is being retried.';
+}
+
+/**
  * How many of a section's contexts the scan still has to ask about, or null when this is
  * not a scan job or nobody has counted yet. Null and 0 are different answers: the counting
  * is lazy, so a section the runner has not opened yet reports null, not "none left".

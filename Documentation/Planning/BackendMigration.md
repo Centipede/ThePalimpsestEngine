@@ -1766,6 +1766,14 @@ having the runner to write them for.
    which is what they are. Offering a job and failing it would spend three attempts and then
    advance it past work nobody did, which reads in the pane as a finished section that is not
    finished. Each phase goes in by adding one function and one key.
+
+   **Queued was right and silent was not.** The first person to press the button on the finished
+   runner got a task, eight jobs and a log holding one line: "advisory lock taken". Nothing was
+   wrong and nothing said so. A truth nobody can find is not much better than a lie, so the source
+   now says once per phase, in the log, how many jobs are waiting at a phase it cannot walk and
+   why; the task serializer sends `implemented_phases`; and the pane turns the two into a sentence.
+   Once per phase and not once a tick — a line every twenty seconds would be worse than the silence
+   it replaces.
 6. **DONE — identity scanning**, end to end: `vault/tools/generating/identity.py` holds the four
    generating tools, `vault/runner/matching.py` the slice source, and the two corrections this
    section records are in it — the per-goal fingerprint and the deferral backoff. The pane was
@@ -1953,6 +1961,8 @@ against the local `own` database.
 - [x] A scan row written before `retry_not_before` existed is still offered, and so is one whose
       payload has no `phase` at all.
 - [x] A triage batch that rejects every context moves the fingerprint. *(The live scan's bug.)*
+- [x] A gather-info job at an unbuilt phase is reported, once per phase, in the log and in the
+      pane — and left queued, unstarted and unretried.
 - [x] **A real scan, end to end, against real data**: dossier, three triage batches, frontier
       exhausted, dormant with its note — and every rejection correct on inspection.
 - [x] The pane shows a scan by the name of who it is looking for, a parked one with the runner's

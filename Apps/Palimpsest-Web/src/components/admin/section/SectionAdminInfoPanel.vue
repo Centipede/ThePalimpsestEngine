@@ -11,6 +11,9 @@
       <div v-if="activeBackgroundTask.identity_name" class="active-task__title">{{ activeBackgroundTask.identity_name }}</div>
       <div v-else-if="activeBackgroundTask.title" class="active-task__title">{{ activeBackgroundTask.title }}</div>
       <div v-if="taskRoot" class="active-task__root">{{ taskRoot }}</div>
+      <!-- Why a gather-info task is sitting still, when it is. The jobs below are queued,
+           which is the truth, and a truth nobody can find is not much better than a lie. -->
+      <div v-if="stalledLine" class="active-task__scan active-task__scan--parked">{{ stalledLine }}</div>
       <!-- The scan's progress is on the task, not on its jobs: a triage batch spans several
            of them, so this line is the only one that says whether anything is happening. -->
       <div
@@ -295,6 +298,7 @@ import {
   buildJobRows,
   describeGoal,
   describeScan,
+  describeStalledPhases,
   describeStopReason,
   jobGlyph,
   remainingContexts,
@@ -390,6 +394,9 @@ const isScan = computed(() => activeBackgroundTask.value?.goal === 'match-identi
 
 /** What the scan is doing, in a sentence; '' for any other goal. */
 const scanLine = computed(() => activeBackgroundTask.value ? describeScan(activeBackgroundTask.value) : '');
+
+/** Why a gather-info task is sitting still, when it is; '' when it is not. */
+const stalledLine = computed(() => activeBackgroundTask.value ? describeStalledPhases(activeBackgroundTask.value) : '');
 
 /**
  * The scan's cursor for one section. A section nobody has opened yet shows '?' rather than

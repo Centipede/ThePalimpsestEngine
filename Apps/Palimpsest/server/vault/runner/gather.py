@@ -24,6 +24,7 @@ reads as running, and releasing it is what stopping means. So a slice stamps
 
 import logging
 
+from django.db.models import Count
 from django.utils import timezone
 
 from service.runner.sources import Outcome, SliceSource, Subject
@@ -215,6 +216,11 @@ class GatherInfoJob(Subject):
 class GatherInfoSource(SliceSource):
     name = "gather-info"
 
+    def __init__(self):
+        # Which unimplemented phases have already been reported, so that the
+        # explanation below is written once per phase and not once per tick.
+        self._reported = set()
+
     def next_subject(self):
         """
         The oldest unfinished job at a phase this runner can walk.
@@ -223,21 +229,70 @@ class GatherInfoSource(SliceSource):
         makes a job already in progress the next one picked, so a task is walked
         through rather than sampled across.
         """
-        if not IMPLEMENTED_PHASES:
-            return None
+        job = None
+        if IMPLEMENTED_PHASES:
+            job = (
+                BackgroundJob.objects.filter(
+                    of_task__goal=BackgroundTask.Goal.GATHER_INFO,
+                    finished_at__isnull=True,
+                    stopped_reason__isnull=True,
+                    gather_info_status__phase__in=sorted(IMPLEMENTED_PHASES),
+                )
+                .select_related("of_task", "in_section", "in_section__of_book")
+                .order_by("started_at", "pk")
+                .first()
+            )
 
-        job = (
-            BackgroundJob.objects.filter(
+        if job is None:
+            self._report_what_is_waiting()
+            return None
+        return GatherInfoJob(job)
+
+    def _report_what_is_waiting(self):
+        """
+        Say, once per phase, that there are jobs here this runner cannot walk.
+
+        **Because the alternative is silence, and silence was wrong.** Leaving a
+        job at an unbuilt phase queued is right -- offering it and failing it
+        would spend three attempts and then advance it past work nobody did --
+        but the first person to press the button on a fresh stack got a task,
+        eight jobs, and a runner log that said nothing at all. "Queued" is the
+        truth, and a truth nobody can find is not much better than a lie.
+
+        One extra query, and only on a tick that found no work of its own.
+        """
+        # Grouped in the database -- one row per phase, not one per job -- and
+        # **not** filtered with `.exclude()`: a job whose JSON has no `phase` key
+        # would vanish from an exclude, which is the trap `matching.next_task()`
+        # is written out at length about. Phases are few; the sorting out happens
+        # here, where a missing phase is simply not a phase.
+        counted = {
+            row["gather_info_status__phase"]: row["jobs"]
+            for row in BackgroundJob.objects.filter(
                 of_task__goal=BackgroundTask.Goal.GATHER_INFO,
                 finished_at__isnull=True,
                 stopped_reason__isnull=True,
-                gather_info_status__phase__in=sorted(IMPLEMENTED_PHASES),
             )
-            .select_related("of_task", "in_section", "in_section__of_book")
-            .order_by("started_at", "pk")
-            .first()
-        )
-        return GatherInfoJob(job) if job else None
+            .values("gather_info_status__phase")
+            .annotate(jobs=Count("pk"))
+        }
+
+        for phase, jobs in sorted(counted.items(), key=lambda pair: str(pair[0])):
+            if not phase or phase in IMPLEMENTED_PHASES:
+                continue
+            if phase in self._reported:
+                continue
+            self._reported.add(phase)
+            logger.warning(
+                "gather-info: %s job(s) are queued at phase %r, which this "
+                "runner cannot walk: the generating half of it is not built "
+                "(section 14, step 5 of the migration document). They will wait "
+                "here, unstarted, until it is -- nothing is lost and nothing "
+                "will be retried. Implemented phases: %s.",
+                jobs,
+                phase,
+                ", ".join(sorted(IMPLEMENTED_PHASES)) or "none",
+            )
 
 
 def source():

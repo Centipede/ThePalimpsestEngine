@@ -52,6 +52,20 @@ class BackgroundJobSerializer(serializers.ModelSerializer):
 class BackgroundTaskSerializer(serializers.ModelSerializer):
     jobs = BackgroundJobSerializer(many=True, read_only=True)
 
+    # Which gather-info phases the runner can actually walk, so the pane can say
+    # "queued, and nothing will pick this up yet" instead of showing eight jobs
+    # that never start and offering no reason. Sent as a list on every task,
+    # because it is a fact about the server and not about this task; empty while
+    # step 5 of the migration is unbuilt, which is the honest answer today.
+    implemented_phases = serializers.SerializerMethodField()
+
+    def get_implemented_phases(self, task):
+        # Imported in the method: vault.runner is the runner's tenant side and
+        # has no business being imported when a serializer module is loaded.
+        from vault.runner.gather import IMPLEMENTED_PHASES
+
+        return sorted(IMPLEMENTED_PHASES)
+
     # The identity being scanned, by name, for the pane's heading: a scan has no
     # title, and "match-identity" over a list of chapter rows says nothing about
     # which person is being looked for.
@@ -76,5 +90,6 @@ class BackgroundTaskSerializer(serializers.ModelSerializer):
             # the whole of "is anything happening", since a scan's jobs are not
             # gripped one at a time the way a gather-info job is.
             "last_sliced_at",
+            "implemented_phases",
             "jobs",
         ]

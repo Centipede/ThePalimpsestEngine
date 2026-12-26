@@ -4,6 +4,7 @@ import {
     buildJobRows,
     describeGoal,
     describeScan,
+    describeStalledPhases,
     describeStopReason,
     jobGlyph,
     jobState,
@@ -49,6 +50,7 @@ function scanTask(state: BackgroundTask['match_identity']): BackgroundTask {
         identity_name: 'Edward Hyde',
         match_identity: state,
         last_sliced_at: null,
+        implemented_phases: [],
         jobs: [],
     };
 }
@@ -224,5 +226,35 @@ describe('remainingContexts', () => {
         expect(remainingContexts(job(2, 'main.ch1', { remaining: null }))).toBeNull();
         expect(remainingContexts(job(3, 'main.ch1', { remaining: [] }))).toBe(0);
         expect(remainingContexts(job(4, 'main.ch1', { remaining: [7, 8] }))).toBe(2);
+    });
+});
+
+describe('describeStalledPhases', () => {
+    function gatherTask(phases: string[], jobs: BackgroundJob[]): BackgroundTask {
+        return { ...scanTask(null), goal: 'gather-info', implemented_phases: phases, jobs };
+    }
+
+    it('says nothing when every queued job is at a phase the server can run', () => {
+        const task = gatherTask(['blocks_summarize'], [job(1, 'main.ch1')]);
+        expect(describeStalledPhases(task)).toBe('');
+    });
+
+    it('names the phases the server cannot run yet, and says nothing is lost', () => {
+        const task = gatherTask([], [job(1, 'main.ch1')]);
+        expect(describeStalledPhases(task)).toContain('cannot run blocks_summarize yet');
+        expect(describeStalledPhases(task)).toContain('Nothing is lost');
+    });
+
+    it('ignores jobs that are finished or given up on', () => {
+        // Neither is waiting on anything, so neither is a reason to explain a stall.
+        const task = gatherTask([], [
+            job(1, 'main.ch1', { finished: '2026-12-26T08:00:00Z' }),
+            job(2, 'main.ch2', { reason: 'no_progress' }),
+        ]);
+        expect(describeStalledPhases(task)).toBe('');
+    });
+
+    it('says nothing about a scan, which has no phases of this kind', () => {
+        expect(describeStalledPhases(scanTask({ phase: 'scanning' }))).toBe('');
     });
 });

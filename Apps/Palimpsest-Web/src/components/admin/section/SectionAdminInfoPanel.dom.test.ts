@@ -43,6 +43,7 @@ function aScan(state: BackgroundTask['match_identity']): BackgroundTask {
         identity_name: 'Edward Hyde',
         match_identity: state,
         last_sliced_at: '2026-12-26T09:00:00Z',
+        implemented_phases: [],
         jobs: [
             {
                 id: 11,
@@ -87,6 +88,9 @@ const aGatherRun: BackgroundTask = {
     identity_name: null,
     match_identity: null,
     last_sliced_at: null,
+    // The phase the one job below sits at, so this task is not reported as stalled: the
+    // stalled wording has its own test.
+    implemented_phases: ['section_essentials_pyramid'],
     jobs: [
         {
             id: 21,
@@ -163,6 +167,20 @@ describe('SectionAdminInfoPanel, following the runner', () => {
         expect(wrapper.find('.active-task__title').text()).toBe('Gathering over main.ch1');
         expect(wrapper.find('.job-row__phase').text()).toBe('SP');
         expect(wrapper.find('.active-task__scan').exists()).toBe(false);
+    });
+
+    it('says why a gather-info task is sitting still, rather than showing rows that never start', async () => {
+        // The complaint that produced this: a task, eight jobs, and nothing in the panel or
+        // the log to say that the phase they sit at is not built on this server yet.
+        const stalled: BackgroundTask = {
+            ...aGatherRun,
+            implemented_phases: [],
+            jobs: [{ ...aGatherRun.jobs[0], started_at: null }],
+        };
+        const wrapper = await panel(stalled);
+        const line = wrapper.find('.active-task__scan');
+        expect(line.text()).toContain('cannot run section_essentials_pyramid yet');
+        expect(line.text()).toContain('Nothing is lost');
     });
 
     it('says there is nothing running when the endpoint sends an empty body', async () => {
