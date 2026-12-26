@@ -94,6 +94,46 @@ class ScanPollTests(ScanSourceTestCase):
         task.save()
         self.assertIsNotNone(matching.IdentityScanSource().next_subject())
 
+    def test_a_scan_written_before_the_retry_field_existed_is_still_offered(self):
+        """
+        The bug a live task found and no test here would have.
+
+        `.exclude(match_identity__retry_not_before__gt=now)` reads as "not those
+        still waiting" and is not: for a row whose JSON has no such key the
+        lookup is SQL NULL, `NOT NULL` is NULL rather than true, and Postgres
+        drops the row. `retry_not_before` was added in December 2026, so every
+        scan row written before it was invisible -- and the runner idled beside a
+        queued scan, logging nothing, because nothing was wrong as far as it
+        could see.
+
+        Every other test in this file creates its task through
+        `set_match_identity_obj`, which always writes the key. This one writes the
+        older shape on purpose.
+        """
+        task = self.a_scan()
+        BackgroundTask.objects.filter(pk=task.pk).update(
+            match_identity={
+                "phase": "scanning",
+                "force": False,
+                "note": None,
+                "frontier": {
+                    "seed_section_pf": "main.ch2",
+                    "radius": 0,
+                    "exhausted": False,
+                },
+            }
+        )
+        subject = matching.IdentityScanSource().next_subject()
+        self.assertIsNotNone(subject)
+        self.assertEqual(subject.key, f"identity-task:{task.pk}")
+
+    def test_a_scan_with_no_phase_at_all_is_offered_rather_than_dropped(self):
+        # The same trap on the other condition: a task whose payload is empty is
+        # queued, not dormant, and "not dormant" must include it.
+        task = self.a_scan()
+        BackgroundTask.objects.filter(pk=task.pk).update(match_identity={})
+        self.assertIsNotNone(matching.IdentityScanSource().next_subject())
+
     def test_the_identity_waited_on_longest_goes_first(self):
         # last_sliced_at nulls first: one identity must not starve another.
         first = self.a_scan()
@@ -170,6 +210,37 @@ class ScanFingerprintTests(ScanSourceTestCase):
             outcome = subject.run()
 
         self.assertEqual(outcome, Outcome.WORKED)
+        self.assertNotEqual(before, self.subject_for(task).fingerprint())
+
+    def test_a_triage_batch_that_rejects_everything_still_moves_it(self):
+        """
+        The live-run bug. This is the scan's most productive slice -- dozens of
+        contexts judged, a row written for each -- and every other term stands
+        still: the phase and the frontier do not move, a rejection is not waiting
+        at triage, and the cursor reads 0 before (the section had not been opened,
+        so its cursor was null) and 0 after (the job is finished and no longer
+        counted). The watchdog struck on every triage slice of a real scan and
+        missed abandoning it only because an `expand` slice fell between each
+        pair and reset the count.
+        """
+        task = self.a_scan()
+        contexts = [self.a_context(name=f"Someone {index}") for index in range(3)]
+        BackgroundJob.objects.create(of_task=task, in_section=self.sections["main.ch2"])
+
+        subject = self.subject_for(task)
+        before = subject.fingerprint()
+
+        # Every answer below the keep threshold: all three are rejected.
+        asked = Asked(probabilities={f"c{context.pk}": 0.01 for context in contexts})
+        with mock.patch.object(answering, "decide", asked.decided):
+            self.assertEqual(subject.run(), Outcome.WORKED)
+
+        self.assertEqual(
+            FindingCandidate.objects.filter(
+                verdict=FindingCandidate.Verdict.REJECTED
+            ).count(),
+            3,
+        )
         self.assertNotEqual(before, self.subject_for(task).fingerprint())
 
     def test_triaging_moves_the_fingerprint(self):

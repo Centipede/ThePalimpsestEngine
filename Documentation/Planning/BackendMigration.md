@@ -1857,6 +1857,36 @@ a scan has no values for any of them — and show instead how many of that chapt
 mentions are still owed an answer, with **`?` for a chapter nobody has opened yet**: the cursor is
 seeded lazily, so "not counted" and "none left" are different answers and the panel says so.
 
+**Two bugs the first live scan found, and neither was reachable from a test.** The scan over
+`Oleg the Wise` ran on 26 December 2026 against the shared database: dossier from Wikipedia and the
+corpus, 42 contexts triaged across five sections in three calls, every one of them correctly
+rejected — Khazars, Magyars, Pechenegs, East Slavs, Igor — and then dormant with its note. It cost
+about five seconds of model time and found the two things below.
+
+  * **`.exclude()` on a JSON key the row does not have drops the row.** `retry_not_before` was added
+    to the payload the same week, so the live task had no such key; the lookup is SQL NULL, `NOT
+    NULL` is NULL rather than true, and Postgres filtered the task out. The runner idled beside a
+    queued scan and logged nothing, because as far as it could see there was nothing to do. Every
+    test passed because they all create their task through `set_match_identity_obj`, which always
+    writes the key. Both conditions in `next_task()` are now written as what is *wanted*, with the
+    absent key spelled out: absent, JSON null, and a value to compare are three states, and only the
+    third can be compared. The same trap was on `phase`, where a task with an empty payload would
+    have vanished the same way.
+  * **The fingerprint needed two more terms**, and the live log is the argument. A triage batch that
+    rejects everything is this thing's most productive slice — 26 contexts judged, 26 rows written —
+    and it moved *nothing* in the five-term tuple: the phase and frontier stand still, a rejection is
+    not waiting at triage, and the cursor reads 0 before (the section had not been opened, so its
+    cursor was null) and 0 after (the job is finished and no longer counted). The watchdog struck on
+    every single triage slice and missed abandoning the scan only because an `expand` slice happened
+    to fall between each pair and reset the count. The count of candidate rows of any kind, and the
+    number of jobs finished, are now terms six and seven.
+
+One smaller thing came with them: the provider SDK and its HTTP stack set their own loggers to
+DEBUG, and `root` cannot hold them back — a logger's own level decides whether a record exists at
+all, and root's handler then emits whatever arrives. Unpinned, one model call wrote a dozen lines
+including the response's `Set-Cookie` header, and the runner makes a call a second. They are pinned
+to WARNING in `settings.LOGGING`.
+
 **And one bug the container found that no test would have.** A fresh runner read the heartbeat left
 on the named volume by the *previous* runner, found it older than the staleness window, and exited 4
 before writing anything — and so did every process the restart policy put in its place, each logging
@@ -1920,6 +1950,11 @@ against the local `own` database.
 - [x] Giving up on a scan parks the task and touches no job's `stopped_reason`, and the parked task
       can still be woken by `start_scan`.
 - [x] A scan queued over a book does not hide the gather-info run working in a section of it.
+- [x] A scan row written before `retry_not_before` existed is still offered, and so is one whose
+      payload has no `phase` at all.
+- [x] A triage batch that rejects every context moves the fingerprint. *(The live scan's bug.)*
+- [x] **A real scan, end to end, against real data**: dossier, three triage batches, frontier
+      exhausted, dormant with its note — and every rejection correct on inspection.
 - [x] The pane shows a scan by the name of who it is looking for, a parked one with the runner's
       words, and a gather-info run exactly as before. *(`SectionAdminInfoPanel.dom.test.ts`.)*
 - [ ] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and

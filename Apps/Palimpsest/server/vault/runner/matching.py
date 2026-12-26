@@ -32,7 +32,7 @@ idle period either.
 import logging
 from datetime import timedelta
 
-from django.db.models import F
+from django.db.models import F, JSONField, Q, Value
 from django.utils import timezone
 
 from service.runner.sources import Outcome, SliceSource, Subject
@@ -59,7 +59,7 @@ class IdentityScan(Subject):
 
     def fingerprint(self):
         """
-        The five terms a scan can move, and every one of them is needed.
+        The seven terms a scan can move. Every one of them has had to be here.
 
         The designed fingerprint -- phase and two cursor lengths -- has no term
         that this work moves: `build_dossier` moves only the phase, and a
@@ -67,9 +67,21 @@ class IdentityScan(Subject):
         from cursors alone would see three identical tuples and abandon **every**
         scan on its third slice, which is the pyramid trap in a second tenant.
 
-        The last term is the one that catches comparing: candidates still waiting
-        at triage. A comparison moves a row out of that count and nothing else
-        here would notice.
+        `waiting` is what catches comparing: a comparison moves a row out of the
+        count of candidates still at triage, and nothing else here would notice.
+
+        **`decided` and `done` were added after watching a real scan**, which
+        struck the no-progress watchdog on every single triage slice and escaped
+        being abandoned only because an `expand` slice happened to fall between
+        each pair and reset the count. A triage batch that rejects everything
+        moves nothing else in this tuple: the phase and the frontier stand still,
+        nothing is left waiting because a rejection is not pending, and the
+        cursor term reads 0 both before and after -- before, because the section
+        had not been opened and its cursor was still null; after, because the job
+        is finished and no longer counted. Yet 26 contexts were judged and 26
+        rows written, which is the most productive slice this thing has. So the
+        count of candidate rows of any kind is a term, and so is the number of
+        jobs finished.
         """
         payload = self.task.get_match_identity_obj()
         frontier = payload.frontier if payload else None
@@ -79,17 +91,23 @@ class IdentityScan(Subject):
                 "match_identity_status", flat=True
             )
         )
-        waiting = FindingCandidate.objects.filter(
-            of_identity_id=self.task.for_identity_id,
+        for_identity = FindingCandidate.objects.filter(
+            of_identity_id=self.task.for_identity_id
+        )
+        waiting = for_identity.filter(
             stage=FindingCandidate.Stage.TRIAGE,
             verdict=FindingCandidate.Verdict.PENDING,
         ).count()
+        decided = for_identity.count()
+        done = self.task.jobs.filter(finished_at__isnull=False).count()
         return (
             payload.phase if payload else None,
             frontier.radius if frontier else None,
             frontier.exhausted if frontier else None,
             remaining,
             waiting,
+            decided,
+            done,
         )
 
     def run(self):
@@ -389,12 +407,36 @@ class IdentityScanSource(SliceSource):
 
     @staticmethod
     def next_task():
-        """The row behind `next_subject`, kept separate so a test can ask for it."""
+        """
+        The row behind `next_subject`, kept separate so a test can ask for it.
+
+        **Neither condition is written as `.exclude()`, and that is the whole
+        point of this method's shape.** `exclude(match_identity__phase="dormant")`
+        reads as "every task that is not dormant" and is not: for a row whose JSON
+        has no `phase` key the lookup is SQL NULL, `NOT NULL` is NULL rather than
+        true, and Postgres drops the row. The same for `retry_not_before`, which
+        was added to the payload in December 2026 -- so **every scan row written
+        before that date was invisible to the runner**, and the runner idled
+        beside a queued scan saying nothing was wrong. A live task found that,
+        not a test: the tests all create their tasks through
+        `set_match_identity_obj`, which always writes the key.
+
+        So both are expressed as what is wanted, with the missing key spelled out:
+        a key that is absent, a key that is JSON null, and a key with a value are
+        three states here, and only the third can be compared.
+        """
         now = timezone.now().isoformat()
+        missing_phase = Q(match_identity__phase__isnull=True)
+        is_dormant = Q(match_identity__phase="dormant")
+        no_retry_set = Q(match_identity__retry_not_before__isnull=True) | Q(
+            match_identity__retry_not_before=Value(None, JSONField())
+        )
+        retry_passed = Q(match_identity__retry_not_before__lte=now)
+
         return (
             BackgroundTask.objects.filter(goal=BackgroundTask.Goal.MATCH_IDENTITY)
-            .exclude(match_identity__phase="dormant")
-            .exclude(match_identity__retry_not_before__gt=now)
+            .filter(missing_phase | ~is_dormant)
+            .filter(no_retry_set | retry_passed)
             .select_related("for_identity", "for_identity__of_facet", "in_book")
             .order_by(F("last_sliced_at").asc(nulls_first=True), "pk")
             .first()
