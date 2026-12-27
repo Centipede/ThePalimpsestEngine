@@ -2002,6 +2002,28 @@ having the runner to write them for.
    why; the task serializer sends `implemented_phases`; and the pane turns the two into a sentence.
    Once per phase and not once a tick — a line every twenty seconds would be worse than the silence
    it replaces.
+   **And one button that is not a phase.** The facet editor's "Populate using LLM" drafts a facet's
+   four queries — one for a paragraph, three for a section at different sizes — in every language
+   the library holds, from the facet's prose description. It is the only endpoint in `vault` that
+   asks a model **inside the request**, and it may because there is nothing to queue: the records it
+   writes are the facet's own fields and the person who pressed the button is watching them appear.
+   It is a `populate` action on the viewset now rather than the 501 it used to be, which leaves the
+   per-block gather as the last stand-in — kept deliberately, since the pipeline gathers over six
+   phases at three levels and a synchronous button that does one block of it no longer earns its
+   place.
+
+   One behaviour is deliberately **not** the old server's. The old `populate` asked for all four
+   queries whenever *any* of them was missing for a language, and wrote all four back — so one gap
+   silently replaced a prompt somebody had tuned by hand. This asks only for the fields that are
+   empty. A button whose whole purpose is to be pressed early and often has to be safe to press
+   twice.
+
+   Three answers, because the three cases differ: **400** when there is no prose to draft from (the
+   editor can fix that), **503** when there is no provider at all (not the facet's fault), and
+   **502** when every language failed — rather than 200 with an unchanged facet, which reads as a
+   button that does nothing. A language that fails while another succeeds is reported in
+   `populate_errors` beside the facet, so a partial result is visible rather than silent.
+
 6. **DONE — identity scanning**, end to end: `vault/tools/generating/identity.py` holds the four
    generating tools, `vault/runner/matching.py` the slice source, and the two corrections this
    section records are in it — the per-goal fingerprint and the deferral backoff. The pane was

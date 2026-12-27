@@ -56,11 +56,14 @@ class NotMigratedTests(RoutesTestCase):
         pressed it.
 
         Two reasons used to be here and are gone: the four routes that only had
-        to write a row for a background process now do exactly that. What is left
-        needs a model in the request itself.
+        to write a row for a background process now do exactly that. The facet
+        editor's "draft these prompts" button went the same way in December 2026
+        -- it is a real action on the viewset now. What is left is the per-block
+        gather, kept deliberately: the pipeline gathers over six phases at three
+        levels, and a synchronous button that does one block of it no longer
+        earns its place.
         """
         cases = {
-            reverse("facet-query-populate", kwargs={"pk": self.facet.pk}): "language model",
             reverse(
                 "content-run-gather-info",
                 kwargs={**self.section_kwargs(), "blockpi": "0.p"},
@@ -80,7 +83,10 @@ class NotMigratedTests(RoutesTestCase):
         would say more about the system than a stranger should learn.
         """
         anonymous = APIClient()
-        url = reverse("facet-query-populate", kwargs={"pk": self.facet.pk})
+        url = reverse(
+            "content-run-gather-info",
+            kwargs={**self.section_kwargs(), "blockpi": "0.p"},
+        )
         self.assertEqual(anonymous.post(url, {}, format="json").status_code, 401)
 
     def test_an_unrouted_path_answers_501_with_the_path(self):

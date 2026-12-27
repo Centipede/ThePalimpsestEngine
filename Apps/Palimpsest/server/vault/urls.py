@@ -9,9 +9,10 @@ path that changes -- see Documentation/Planning/BackendMigration.md.
 
 Two ordering rules, and both matter:
 
-  * **The 501 routes come before the ones they shadow.** `facet-query/<pk>/
-    populate/` has to be matched before the router's detail route would swallow
-    it as an unknown action.
+  * **A 501 route that shadows a real one comes first.** None does today:
+    `facet-query/<pk>/populate/` used to, and is now a real action on the
+    viewset. Should another be added, it has to be matched before the router's
+    detail route would swallow it as an unknown action.
   * **The catch-all is last.** Anything under /api/vault/ that is not above
     answers 501 with its own path, rather than an HTML 404 that looks like a
     routing bug.
@@ -60,8 +61,14 @@ router.register(
 # as each route gains its implementation, so that a 501 from `vault` keeps
 # meaning "not built" and never comes to mean "no key".
 #
-# What is left needs a model IN THE REQUEST. Both of these generate records and
-# hand them straight back, with nothing to queue and nobody to queue it for.
+# What is left needs a model IN THE REQUEST, generating records and handing them
+# straight back with nothing to queue. The facet editor's "draft these prompts"
+# button was the other one, and in December 2026 it answers for real -- as a
+# `populate` action on the viewset, which is why it is no longer listed here and
+# why the ordering rule above now concerns one route rather than two. The
+# per-block gather was left where it is on purpose: the pipeline now gathers over
+# six phases at three levels, and a synchronous button that does one block of it
+# no longer earns its place.
 
 NEEDS_MODEL = (
     "This needs a language model, which is not part of this backend yet. "
@@ -69,12 +76,6 @@ NEEDS_MODEL = (
 )
 
 not_migrated = [
-    # The facet editor's "draft these prompts for me" button.
-    path(
-        "facet-query/<int:pk>/populate/",
-        NotMigratedReasonView.as_view(reason=NEEDS_MODEL),
-        name="facet-query-populate",
-    ),
     # The per-block one, which the old server ran synchronously in the request.
     path(
         "book/<slug:bookmn>/section/<str:secpf>/content/<str:blockpi>/maintenance/job/run_gather_info",
