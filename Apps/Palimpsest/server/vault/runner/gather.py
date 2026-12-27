@@ -11,9 +11,10 @@ runner that can do that phase. The alternative, offering it and failing, would
 burn three attempts and then advance the job past work nobody did, which reads in
 the pane as a finished section that is not finished.
 
-That set grows one entry at a time as §14's step 5 lands. `section_essentials`
-and `blocks_summarize` are in, in December 2026; the rest are still queued, and
-`_report_what_is_waiting` says so once per phase.
+That set grows one entry at a time as §14's step 5 lands. Three of the six are
+in, in December 2026: `section_essentials`, `blocks_summarize` and
+`blocks_find_facets`. The rest are still queued, and `_report_what_is_waiting`
+says so once per phase.
 
 **A phase function has three answers, not two.** `finished` and `not_finished`
 were enough while a phase could only progress or raise. They are not enough for a
@@ -37,9 +38,15 @@ from django.db.models import Count
 from django.utils import timezone
 
 from service.runner.sources import Outcome, SliceSource, Subject
-from vault.models import BackgroundJob, BackgroundTask
+from vault.models import (
+    BackgroundJob,
+    BackgroundTask,
+    FacetQuery,
+    get_active_facets_for_book,
+)
 from vault.tools import manifests, scheduling
 from vault.tools.generating import blocks as generating_blocks
+from vault.tools.generating import findings as generating_findings
 from vault.tools.generating import essentials as generating_essentials
 from vault.tools.pyramid import PyramidWalk
 
@@ -124,6 +131,128 @@ def phase_blocks_summarize(section, job):
     return "finished" if not status["remaining_blocks"] else "not_finished"
 
 
+def phase_blocks_find_facets(section, job):
+    """
+    One facet of one batch of blocks: the phase with **two** cursors.
+
+    `remaining_facets` is the outer one and `remaining_blocks` the inner, and
+    they are nested rather than crossed: a block done for people may still be
+    owed for places, so the block cursor is re-seeded per facet from that
+    facet's own flags. A slice does one batch of one facet, which is one call.
+
+    The facets come from the task's `needs`, not from the book's active facets.
+    What was asked for is what gets done -- a run started for people must not
+    quietly also cost a pass for places.
+
+    Finishing a facet costs one slice that consumes nothing but the cursor: it
+    re-seeds for the next facet and reports `not_finished`. That is work in the
+    only sense the loop cares about -- the fingerprint moves -- and it is cheaper
+    than the alternative of looking ahead, which would have to read the manifest
+    of every block of every remaining facet before taking any work at all.
+    """
+    blocks = list(section.contents_ordered())
+    if not blocks:
+        return "finished"
+
+    force = scheduling.job_is_forced(job)
+    status = job.gather_info_status or {}
+    remaining_facets = status.get("remaining_facets")
+
+    if remaining_facets is None:
+        remaining_facets = list(
+            job.of_task.gather_info.get("needs", {})
+            .get("for_content", {})
+            .get("facets", [])
+            or []
+        )
+        status["remaining_facets"] = remaining_facets
+        status["remaining_blocks"] = (
+            manifests.pending_block_path_ids(
+                blocks, facet=remaining_facets[0], force=force
+            )
+            if remaining_facets
+            else []
+        )
+        job.gather_info_status = status
+        job.save(update_fields=["gather_info_status"])
+
+    if not remaining_facets:
+        return "finished"
+
+    facet = FacetQuery.objects.filter(
+        machine_name_plural=remaining_facets[0]
+    ).first()
+    if facet is None:
+        # A facet named in the task that no longer exists. Dropping it is the
+        # honest answer: the alternative is a job that can never finish.
+        logger.warning(
+            "gather-info (blocks_find_facets): facet %r is gone; dropping it "
+            "from the run over %s.",
+            remaining_facets[0],
+            section.path_full,
+        )
+        return _next_facet(job, blocks, remaining_facets, force)
+
+    remaining_blocks = status.get("remaining_blocks") or []
+    if not remaining_blocks:
+        return _next_facet(job, blocks, remaining_facets, force)
+
+    batch_ids = remaining_blocks[: generating_findings.BATCH_SIZE]
+    by_path_id = {block.path_id: block for block in blocks}
+    batch = [by_path_id[path_id] for path_id in batch_ids if path_id in by_path_id]
+
+    if batch:
+        _result, error = generating_findings.blocks_find_facets_batch(
+            section,
+            batch,
+            facet,
+            sibling_facets=get_active_facets_for_book(section.of_book),
+            force=force,
+        )
+        if error:
+            logger.warning(
+                "gather-info (blocks_find_facets): section %s, facet %s, batch "
+                "%s: %s",
+                section.path_full,
+                facet.machine_name_plural,
+                ", ".join(batch_ids),
+                error,
+            )
+    else:
+        logger.info(
+            "gather-info (blocks_find_facets): section %s no longer holds %s; "
+            "dropping them from the cursor.",
+            section.path_full,
+            ", ".join(batch_ids),
+        )
+
+    status = job.gather_info_status or {}
+    status["remaining_blocks"] = remaining_blocks[len(batch_ids):]
+    job.gather_info_status = status
+    job.save(update_fields=["gather_info_status"])
+    return "not_finished"
+
+
+def _next_facet(job, blocks, remaining_facets, force):
+    """
+    Move the outer cursor on, and re-seed the inner one for the facet now first.
+
+    Re-seeded rather than reused: `pending_block_path_ids` answers per facet, and
+    a block already done for people may be owed for places.
+    """
+    following = remaining_facets[1:]
+    status = job.gather_info_status or {}
+    status["remaining_facets"] = following
+    status["remaining_blocks"] = (
+        manifests.pending_block_path_ids(blocks, facet=following[0], force=force)
+        if following
+        else []
+    )
+    job.gather_info_status = status
+    job.save(update_fields=["gather_info_status"])
+    return "not_finished" if following else "finished"
+
+
 def phase_section_essentials(section, job):
     """
     One section's digest and outline, in one call.
@@ -158,9 +287,9 @@ def phase_section_essentials(section, job):
 #: six names are the `JobGatherInfoStatus.phase` values, and the five still
 #: missing are:
 #:
-#:   blocks_find_facets, section_cluster_findings, section_find_facets,
-#:   section_essentials_pyramid
+#:   section_cluster_findings, section_find_facets, section_essentials_pyramid
 PHASES = {
+    "blocks_find_facets": phase_blocks_find_facets,
     "blocks_summarize": phase_blocks_summarize,
     "section_essentials": phase_section_essentials,
 }

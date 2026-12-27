@@ -1817,12 +1817,69 @@ having the runner to write them for.
    reports NOTHING; one whose job vanishes *during* it reports WORKED, because the records it
    wrote are the durable half and the job row was only the bookkeeping.
 
-   Still queued, in the order their old implementations suggest the work will go: `blocks_summarize`
-   (~163 lines), `section_cluster_findings` (~286), `section_find_facets` (~312), `blocks_find_facets`
-   (~619), `section_essentials_pyramid` (~870, planner half already migrated). The first of them
-   wants the two pure helpers §14 still lists as outstanding, `pending_block_path_ids` and a
-   `filter_pending` in `manifests.py`: a cursor over blocks is what `section_essentials` was the one
-   phase not to need.
+   **Two of six, the same day: `blocks_summarize`.** Five blocks to a call, and the first phase with
+   a cursor — which is why it is a phase at all rather than part of the one before: a chapter of a
+   hundred paragraphs is twenty calls and a slice has to be able to stop between them.
+   `remaining_blocks` holds path_ids rather than primary keys, because a person reads that cursor in
+   the pane and `1.p` says where the runner is while `48213` says nothing. The two pure helpers this
+   step listed as outstanding came with it, in `manifests.py` where it said they belonged:
+   `filter_pending`, one batch read for any number of targets, and `pending_block_path_ids` over it.
+
+   **A failed batch is consumed like a successful one**, and that is where a cursored phase parts
+   company with `section_essentials`. The tool records the failure against every block it was about
+   and sets no flag, so a later run asks again — failure mode 3 applied to a batch instead of a
+   step. Deferring instead would retry the same sick batch once an idle period for ever: dropping it
+   bounds the spend by the work rather than by the clock. `deferred` stays what it is for, a phase
+   whose call is indivisible.
+
+   The rolling context — the previous block's summary, which is what keeps paragraph digests from
+   reading like five unrelated notes — is read from that block's `EssentialDigest` rather than
+   carried in the job's JSON, so a restart mid-chapter continues with the context the last batch
+   actually produced.
+
+   **Three of six: `blocks_find_facets`, the phase with two cursors.** `remaining_facets` outside,
+   `remaining_blocks` inside, nested rather than crossed: a block done for people may still be owed
+   for places, so the inner cursor is re-seeded per facet from that facet's own flags. The facets
+   come from the task's `needs`, not from the book's active facets — what was asked for is what gets
+   done, and a run started for people must not quietly also buy a pass for places. A facet named in
+   a task and since deleted is dropped with a warning, because the alternative is a job that can
+   never finish.
+
+   Three things are wrapped around the facet's own query, each because the answer was worse without
+   it: the **sibling exclusions**, which give a finding that is not an instance of this facet
+   somewhere else to go (the old hardcoded extraction got that for free by asking for people, times,
+   places and works in one schema); the **non-finding filter**, because models answer "no time
+   period found" as though it were a finding, in English over a Danish book, and such a row reaches
+   the reader as an entity of that name; and **quote verification** through the already-migrated
+   `vault/tools/quotes.py`, because a finding whose quote is not in the block it was filed against
+   was either invented or misfiled. The offsets of the quotes that survive are kept, so the reader
+   highlights the passage instead of searching for it again.
+
+   **Every block in the batch is flagged, including the ones that yielded nothing.** The query ran
+   over all of them and a paragraph that mentions nobody is done. Flagging only the productive ones
+   re-asks the barren ones on every run for ever, which is this pipeline's most expensive mistake.
+
+   The regeneration rule that comes with it is `vault/tools/findings.py`: findings on a block whose
+   facet flag is not set are the debris of a half-finished run and are deleted before new ones land,
+   **except anything a person made** — an occurrence carrying `extracted_data['manual']`. That
+   exemption is two queries rather than one `.exclude(extracted_data__manual=True)`, for the
+   NULL-safety reason that is by now this section's refrain: a row whose `extracted_data` is NULL or
+   simply lacks the key makes the lookup NULL, `NOT NULL` is NULL rather than true, and the row falls
+   out of the queryset and is never deleted. A context left holding nothing is deleted with it;
+   `of_context` is SET_NULL, so a mention on a block this run is not touching keeps both itself and
+   its entity.
+
+   **One thing the live run turned up, for the owner rather than the code.** The library holds 383
+   block-level findings and 92 block manifests: the old worker's facet passes largely predate the
+   manifest, so by the rule above those findings are *untrusted* and a gather run over a section
+   that already has them will delete and regenerate them — losing their clustering, and any identity
+   candidates hanging off those contexts. The old worker would have done the same thing; it is not a
+   regression. But it means the first library-wide facet run is a decision, not a formality, and the
+   per-facet filter is what makes it survivable: a run for one facet leaves the others alone.
+
+   Still queued, in the order the work will go: `section_cluster_findings` (~286 lines),
+   `section_find_facets` (~312), `section_essentials_pyramid` (~870, planner half already
+   migrated).
 
    **Queued was right and silent was not.** The first person to press the button on the finished
    runner got a task, eight jobs and a log holding one line: "advisory lock taken". Nothing was

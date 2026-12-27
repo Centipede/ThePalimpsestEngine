@@ -504,7 +504,8 @@ class GatherSourceTests(TestCase):
         advance the job past work nobody did.
         """
         self.assertEqual(
-            sorted(gather.PHASES), ["blocks_summarize", "section_essentials"]
+            sorted(gather.PHASES),
+            ["blocks_find_facets", "blocks_summarize", "section_essentials"],
         )
         # Section-level facets: planned, and nothing walks that phase yet.
         create_gather_info_task(self.root, needs(section_facets=["people"]))
@@ -538,7 +539,11 @@ class GatherSourceTests(TestCase):
         said = "\n".join(logged.output)
         self.assertIn("queued at phase 'section_find_facets'", said)
         self.assertIn("not built", said)
-        self.assertIn("Implemented phases: blocks_summarize, section_essentials", said)
+        self.assertIn(
+            "Implemented phases: blocks_find_facets, blocks_summarize, "
+            "section_essentials",
+            said,
+        )
 
     def test_it_says_so_once_and_not_once_a_tick(self):
         # A line every twenty seconds for as long as the task exists would be
@@ -956,6 +961,148 @@ class BlocksSummarizeSliceTests(NoProviderCalls, TestCase):
 
         self.assertEqual(outcome, Outcome.WORKED)
         self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+
+
+@WITH_KEY
+class BlocksFindFacetsSliceTests(NoProviderCalls, TestCase):
+    """
+    The phase with two cursors, and the only one where they are nested.
+
+    A block done for people may still be owed for places, so the block cursor is
+    re-seeded from each facet's own flags rather than reused. What is asserted
+    here is that nesting: one batch of one facet per slice, the inner cursor
+    starting again when the outer one moves, and the job ending exactly once.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.people = factories.make_facet(
+            query_block={"en": "Find every person."}
+        )
+        self.places = factories.make_facet(
+            singular="place", plural="places", name="Place",
+            query_block={"en": "Find every place."},
+        )
+        self.book = factories.make_book(sections=1, paragraphs_per_section=7)
+        self.section = self.book.sections.get(path_full="main.ch1")
+        self.calls = []
+        patcher = mock.patch.object(answering, "answer_object", self._answer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _answer(self, prompt, instruction, properties, model=None, name="answer"):
+        """Record which facet was asked about which blocks, and find nothing."""
+        facet = "people" if "Find every person." in instruction else "places"
+        ids = [
+            line.split("Block ID: ", 1)[1].strip()
+            for line in prompt.splitlines()
+            if line.startswith("Block ID: ")
+        ]
+        self.calls.append((facet, ids))
+        return {"results": []}
+
+    def a_job(self, facets=("people", "places")):
+        task, _ = create_gather_info_task(
+            self.section, needs(content_facets=list(facets))
+        )
+        job = task.jobs.get(in_section=self.section)
+        # The plan is blocks_find_facets then section_cluster_findings; this test
+        # is about the first of those.
+        return job
+
+    def run_slices(self, job, limit=12):
+        outcomes = []
+        for _ in range(limit):
+            if not BackgroundJob.objects.filter(
+                pk=job.pk, finished_at__isnull=True
+            ).exists():
+                break
+            subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+            if (subject.job.gather_info_status or {}).get("phase") != "blocks_find_facets":
+                break
+            outcomes.append(subject.run())
+        return outcomes
+
+    def test_one_slice_asks_one_facet_about_one_batch(self):
+        job = self.a_job()
+        gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(len(self.calls), 1)
+        facet, ids = self.calls[0]
+        self.assertEqual(facet, "people")
+        self.assertEqual(len(ids), 5)
+
+        job.refresh_from_db()
+        self.assertEqual(job.gather_info_status["remaining_facets"], ["people", "places"])
+        self.assertEqual(len(job.gather_info_status["remaining_blocks"]), 2)
+
+    def test_the_block_cursor_starts_again_for_the_next_facet(self):
+        """
+        The nesting. Seven blocks and two facets is two batches each, plus the
+        slice that turns the outer cursor.
+        """
+        job = self.a_job()
+        self.run_slices(job)
+
+        asked = [facet for facet, _ids in self.calls]
+        self.assertEqual(asked, ["people", "people", "places", "places"])
+        # Every block was asked about once per facet, and no block twice for one.
+        for facet in ("people", "places"):
+            ids = [i for f, batch in self.calls if f == facet for i in batch]
+            self.assertEqual(len(ids), 7)
+            self.assertEqual(len(set(ids)), 7)
+
+    def test_the_phase_ends_and_the_job_moves_on(self):
+        job = self.a_job()
+        self.run_slices(job)
+
+        job.refresh_from_db()
+        # Clustering is planned after this phase, so the job advances rather
+        # than finishing -- and the advance clears both cursors, because the
+        # next phase seeds its own.
+        self.assertEqual(job.gather_info_status["phase"], "section_cluster_findings")
+        self.assertIsNone(job.gather_info_status["remaining_facets"])
+
+    def test_a_facet_the_blocks_are_already_done_for_costs_no_call(self):
+        for block in self.section.contents_ordered():
+            factories.make_content_manifest(block, facets=["people"])
+        job = self.a_job()
+        self.run_slices(job)
+
+        self.assertEqual([facet for facet, _ in self.calls], ["places", "places"])
+
+    def test_a_facet_that_has_been_deleted_is_dropped_from_the_run(self):
+        """
+        Otherwise the job can never finish: the cursor names something that
+        cannot be fetched, and every slice would fail on it for ever.
+        """
+        job = self.a_job(facets=["people", "places"])
+        self.places.delete()
+
+        with self.assertLogs("vault.runner.gather", level="WARNING"):
+            self.run_slices(job)
+
+        self.assertEqual([facet for facet, _ in self.calls], ["people", "people"])
+        job.refresh_from_db()
+        self.assertEqual(job.gather_info_status["phase"], "section_cluster_findings")
+
+    def test_the_fingerprint_moves_on_the_slice_that_turns_the_outer_cursor(self):
+        """
+        That slice consumes no blocks and makes no call -- it only re-seeds --
+        so without the facet cursor in the fingerprint it would look like a
+        no-progress tick.
+        """
+        job = self.a_job()
+        # Walk to the end of the first facet.
+        for _ in range(2):
+            gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        before = subject.fingerprint()
+        subject.run()
+        after = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).fingerprint()
+
+        self.assertNotEqual(before, after)
 
 
 @WITH_KEY
