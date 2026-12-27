@@ -89,6 +89,92 @@ class SchemaShapeTests(TestCase):
         self.assertEqual(items["required"], ["name"])
         self.assertFalse(items["additionalProperties"])
 
+    def test_a_keyword_strict_mode_refuses_is_dropped(self):
+        """
+        `format`, `minItems` and their kind constrain values rather than shape.
+        Strict mode refuses unknown keywords outright rather than ignoring them,
+        and these schemas were written where everything was accepted.
+        """
+        strict = generating.strict_object(
+            {
+                "dates": {
+                    "type": "array",
+                    "items": {"type": "string", "format": "date"},
+                    "minItems": 1,
+                }
+            }
+        )
+        dates = strict["properties"]["dates"]
+        self.assertNotIn("minItems", dates)
+        self.assertNotIn("format", dates["items"])
+        self.assertEqual(dates["items"], {"type": "string"})
+
+    def test_a_tuple_written_as_prefix_items_becomes_an_array_of_its_type(self):
+        """
+        The live failure, exactly: `interval_years` is `[start, end]` as
+        `prefixItems`, which leaves no `items` at all -- and an array with no
+        `items` is refused by the provider, not ignored. A homogeneous tuple
+        says the same thing as an array of that type, minus the length.
+        """
+        strict = generating.strict_object(
+            {
+                "interval_years": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "prefixItems": [{"type": "integer"}, {"type": "integer"}],
+                    },
+                }
+            }
+        )
+        inner = strict["properties"]["interval_years"]["items"]
+        self.assertEqual(inner, {"type": "array", "items": {"type": "integer"}})
+
+    def test_a_mixed_tuple_becomes_text_and_says_so(self):
+        with self.assertLogs(
+            "vault.tools.generating.sectionfindings", level="WARNING"
+        ) as logged:
+            strict = generating.strict_object(
+                {
+                    "pair": {
+                        "type": "array",
+                        "prefixItems": [{"type": "integer"}, {"type": "string"}],
+                    }
+                }
+            )
+
+        self.assertEqual(strict["properties"]["pair"]["items"], {"type": "string"})
+        self.assertIn("no usable item type", "\n".join(logged.output))
+
+    def test_a_property_with_no_type_is_inferred_rather_than_refused(self):
+        strict = generating.strict_object(
+            {
+                "where": {"properties": {"city": {"type": "string"}}},
+                "years": {"items": {"type": "integer"}},
+                "note": {"title": "Note"},
+            }
+        )
+        self.assertEqual(strict["properties"]["where"]["type"], "object")
+        self.assertEqual(strict["properties"]["years"]["type"], "array")
+        self.assertEqual(strict["properties"]["note"]["type"], "string")
+
+    def test_the_branches_of_an_any_of_are_made_strict_too(self):
+        strict = generating.strict_object(
+            {
+                "either": {
+                    "anyOf": [
+                        {"type": "object", "properties": {"a": {"type": "string"}}},
+                        {"type": "string"},
+                    ]
+                }
+            }
+        )
+        first = strict["properties"]["either"]["anyOf"][0]
+        self.assertEqual(first["required"], ["a"])
+        self.assertFalse(first["additionalProperties"])
+
     def test_few_and_many_ask_for_a_list_and_one_does_not(self):
         properties = {"name": {"type": "string"}}
         for variant in ("few", "many"):

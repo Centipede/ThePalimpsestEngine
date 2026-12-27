@@ -1925,18 +1925,39 @@ having the runner to write them for.
 
    **The stored schemas had to be normalised, and this is the one thing here that is new rather than
    carried.** The old path went through langchain's `with_structured_output`, which enforced
-   nothing; `answering.answer_object` goes through the provider's strict JSON-schema mode, which
-   requires every key of every object to be listed in `required` and `additionalProperties` to be
-   false at every level. The schemas in the database were written under the first rule and would be
-   refused under the second, so `strict_object` walks them — into nested objects and into the items
-   of arrays — and fills both in. A field the model cannot fill comes back empty, which is the same
-   bargain the essentials phase already makes. Verified against the real provider with a schema
-   holding an object inside a list item, which is precisely the shape that fails unnormalised.
+   nothing; `answering.answer_object` goes through the provider's strict JSON-schema mode, which is
+   narrower than the JSON Schema these were written in, in three ways that each cost a live call to
+   find:
 
-   **No facet application in the live library enables a section variant**, so this phase currently
-   finds nothing to do there and cannot be verified against real data without changing the owner's
-   configuration — which is the owner's decision, not a migration step. It was probed instead
-   against a section built for the purpose in the local database and rolled back.
+   * **Every object must list every key in `required`** and set `additionalProperties: false`.
+   * **Every array must declare `items`.** `times.schema_section_one` writes `interval_years` as a
+     tuple — `prefixItems: [integer, integer]` for `[1450, 1650]` — and strict mode has no
+     `prefixItems`, so after the unknown keyword goes the inner array declares nothing and the call
+     is **refused outright**. A homogeneous tuple collapses to an array of that type, which says the
+     same thing minus the length; a mixed one collapses to strings, with a warning naming the field.
+   * **An unknown keyword is refused, not ignored.** `format: date` on a string is enough to fail
+     the call. Only the strict subset survives `STRICT_KEYWORDS`; the rest constrain *values*, which
+     strict mode does not police and the prompt asks for in words anyway.
+
+   `strict_schema` walks a stored schema and fixes all three, recursing through nested objects,
+   array items and `anyOf` branches. A field the model cannot fill comes back empty, which is the
+   same bargain the essentials phase already makes.
+
+   **A correction, and the reason it is worth writing down.** This section first recorded that no
+   facet application in the live library enables a section variant, and that the phase therefore had
+   nothing to do. That was false, and read off the wrong database: a `docker compose exec api` had
+   attached to a live `docker compose run api` test container — the trap this document already
+   records — so the query answered from the empty local database. The History topic enables
+   `times` and `places` as *one* and `people`, `events` and `institutions` as *few*, with real
+   schemas for each. **A reading from `exec api` taken while a test run is alive is worth nothing**,
+   and the cost of believing one here was a false claim in a planning document and in a commit
+   message.
+
+   Verified live on `pol-rus1/main.del2.kap2`, a Danish history book: five facets, fourteen section
+   findings, `interval_years` coming back as `[[900, 999], [800, 899]]` — the tuple shape that
+   needed the collapse, holding exactly what the chapter says. The first run of it is also what
+   found the bug, and the manifest behaved as designed: `times` failed its structured pass, kept its
+   flag off, recorded the provider's own complaint in the log, and left the other four flagged.
 
    **Six of six: `section_essentials_pyramid`**, and with it step 5 is done. The planner half was
    migrated in November and is what the status endpoint already answered from; what landed now is

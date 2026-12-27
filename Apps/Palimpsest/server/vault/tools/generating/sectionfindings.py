@@ -172,34 +172,118 @@ def build_prose_prompt(section, variants):
     )
 
 
+#: The only keywords the provider's strict JSON-schema mode accepts. A stored
+#: facet schema was written for a validator that accepted everything, so anything
+#: else is dropped: `format`, `minItems`, `pattern` and their kind constrain the
+#: *values*, which strict mode does not police and which the prompt asks for in
+#: words anyway.
+STRICT_KEYWORDS = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "enum",
+        "anyOf",
+        "description",
+        "title",
+    }
+)
+
+
+def strict_schema(node, where="schema"):
+    """
+    One sub-schema, rewritten into what strict structured output accepts.
+
+    Strict mode is narrower than the JSON Schema these were written in, in three
+    ways that all showed up in the first live run:
+
+      * **Every object must list every key in `required`** and set
+        `additionalProperties: false`. A field the model cannot fill comes back
+        empty, which is the same bargain the essentials phase makes.
+      * **Every array must declare `items`.** A tuple written as `prefixItems`
+        -- `interval_years` is `[start, end]` that way -- leaves no `items` at
+        all, and the call is refused outright. A homogeneous tuple collapses to
+        an array of that type, which says the same thing minus the length; a
+        mixed one collapses to strings, with a warning, because guessing one
+        branch would be worse than asking for text.
+      * **Unknown keywords are refused**, not ignored. See `STRICT_KEYWORDS`.
+    """
+    if not isinstance(node, dict) or not node:
+        return {"type": "string"}
+
+    out = {key: value for key, value in node.items() if key in STRICT_KEYWORDS}
+    kind = out.get("type")
+
+    if kind is None:
+        # Infer rather than refuse: these schemas predate strict mode and a
+        # missing `type` beside `properties` means exactly one thing.
+        if "properties" in node:
+            kind = "object"
+        elif "items" in node or "prefixItems" in node:
+            kind = "array"
+        else:
+            kind = "string"
+        out["type"] = kind
+
+    if "anyOf" in out:
+        out["anyOf"] = [
+            strict_schema(branch, f"{where}|") for branch in out["anyOf"]
+        ]
+        return out
+
+    if kind == "object":
+        properties = {
+            name: strict_schema(value, f"{where}.{name}")
+            for name, value in (node.get("properties") or {}).items()
+        }
+        out["properties"] = properties
+        out["required"] = list(properties)
+        out["additionalProperties"] = False
+        return out
+
+    if kind == "array":
+        items = node.get("items")
+        if not isinstance(items, dict) or not items:
+            items = _items_from_prefix(node.get("prefixItems"), where)
+        out["items"] = strict_schema(items, f"{where}[]")
+        return out
+
+    return out
+
+
+def _items_from_prefix(prefix_items, where):
+    """
+    An `items` for a tuple written as `prefixItems`, or a string fallback.
+
+    A tuple of one repeated type is an array of that type with the length
+    dropped, which is a faithful translation. Anything else is text, and said so
+    out loud.
+    """
+    if isinstance(prefix_items, list) and prefix_items:
+        kinds = {
+            item.get("type") for item in prefix_items if isinstance(item, dict)
+        }
+        if len(kinds) == 1 and None not in kinds:
+            return {"type": kinds.pop()}
+    logger.warning(
+        "section_find_facets: %s is an array with no usable item type; asking "
+        "for strings. Fix the facet's schema to say what it holds.",
+        where,
+    )
+    return {"type": "string"}
+
+
 def strict_object(properties, required=None):
     """
-    A JSON-schema object the provider's strict mode will accept.
-
-    Strict structured output requires every key of an object to be listed in
-    `required` and `additionalProperties` to be false -- at every level. A stored
-    facet schema was written for a library that enforced neither, so it is
-    normalised here rather than rejected. A field the model cannot fill comes
-    back empty, which is the same bargain the essentials phase makes.
+    A JSON-schema object the provider's strict mode will accept, from a stored
+    properties map. `required` is ignored on purpose: strict mode requires every
+    key, and a field the model cannot fill comes back empty.
     """
-    properties = dict(properties or {})
-    for key, value in properties.items():
-        if isinstance(value, dict) and value.get("type") == "object":
-            properties[key] = strict_object(value.get("properties"), value.get("required"))
-        elif isinstance(value, dict) and value.get("type") == "array":
-            items = value.get("items")
-            if isinstance(items, dict) and items.get("type") == "object":
-                value = dict(value)
-                value["items"] = strict_object(
-                    items.get("properties"), items.get("required")
-                )
-                properties[key] = value
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": properties,
-        "required": list(properties),
-    }
+    return strict_schema(
+        {"type": "object", "properties": dict(properties or {})}, "schema"
+    )
 
 
 def schema_properties(schema):
