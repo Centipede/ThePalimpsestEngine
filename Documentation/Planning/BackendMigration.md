@@ -1802,6 +1802,21 @@ having the runner to write them for.
    bookmark could point at, and the slice is therefore either the whole phase or none of it. That is
    also what put a sixth term in the fingerprint — see failure mode 4.
 
+   **And one bug the first live gather found, which no test had reason to reach.** A gather run
+   replaces whatever was already running over a subtree — and a slice is a model call long, so
+   pressing the button again deletes the job the runner is holding. The job's own writes went
+   through `save()`, and a bare `save()` whose UPDATE matches no row **falls through to an
+   INSERT**: the deleted job came back, as a job of a task that had been deleted with it, and
+   Postgres refused it on the foreign key. The loop survived it exactly as designed — logged,
+   declined to call it work, carried on — but the row would have been resurrected had the task
+   still existed, which is the quieter half of the same bug. `save(update_fields=...)` is not the
+   fix: Django raises `NotUpdated` from inside its own `atomic(savepoint=False)`, which marks any
+   surrounding transaction for rollback, so the recoverable error is not recoverable. The grip,
+   the release, the phase advance and `give_up` now write through the queryset, where an UPDATE
+   matching no row is simply an update of nothing. A slice whose job vanishes *before* the call
+   reports NOTHING; one whose job vanishes *during* it reports WORKED, because the records it
+   wrote are the durable half and the job row was only the bookkeeping.
+
    Still queued, in the order their old implementations suggest the work will go: `blocks_summarize`
    (~163 lines), `section_cluster_findings` (~286), `section_find_facets` (~312), `blocks_find_facets`
    (~619), `section_essentials_pyramid` (~870, planner half already migrated). The first of them

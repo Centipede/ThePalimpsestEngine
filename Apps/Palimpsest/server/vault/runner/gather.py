@@ -209,7 +209,9 @@ class GatherInfoJob(Subject):
                 f"PHASES disagree."
             )
 
-        self.take()
+        if not self.take():
+            return self._vanished("before its slice began")
+
         try:
             outcome = walker(section, self.job)
         except Exception:
@@ -242,10 +244,37 @@ class GatherInfoJob(Subject):
         scheduling.delete_task_if_finished(self.job.of_task)
         return Outcome.WORKED
 
+    def _vanished(self, when):
+        """
+        This job's row is gone. Idle, not work, and nothing to give up on.
+
+        NOTHING is what `sources.py` already defines for a subject claimed or
+        emptied between the poll and the slice, and a deleted job is that case.
+        It earns no no-progress strike, which is right: nothing was claimed.
+
+        Only the grip reports this, because only the grip is taken before the
+        money is spent. A job deleted *during* the call is a slice that did its
+        work and then found its bookkeeping gone -- the records it wrote are the
+        durable half and are already written, so that slice reports WORKED and
+        the writes that would have advanced a deleted row quietly touch nothing.
+        """
+        logger.info(
+            "gather-info: job %s was deleted %s; nothing to record.",
+            self.job.pk,
+            when,
+        )
+        return Outcome.NOTHING
+
     def give_up(self, reason):
         self.job.stopped_reason = reason
         self.job.stopped_at = timezone.now()
-        self.job.save(update_fields=["stopped_reason", "stopped_at"])
+        touched = BackgroundJob.objects.filter(pk=self.job.pk).update(
+            stopped_reason=reason, stopped_at=self.job.stopped_at
+        )
+        if not touched:
+            # Nothing to give up on: the row went away while the watchdog was
+            # deciding. Writing it back would recreate a job nobody wants.
+            return
         scheduling.delete_task_if_finished(self.job.of_task)
 
     def note_resumed(self):
@@ -277,14 +306,34 @@ class GatherInfoJob(Subject):
     # --- the grip ------------------------------------------------------------
 
     def take(self):
+        """
+        Claim the job, and say whether it was still there to claim.
+
+        Through the queryset rather than `save()`: see `reset_job_to`, which
+        records what a live run cost to learn. An UPDATE that matches no row
+        means the job was deleted between the poll and here -- which is cheap
+        news, because it arrives before the model call rather than after it.
+        """
         self.job.started_at = timezone.now()
         self.job.stopped_at = None
         self.job.stopped_reason = None
-        self.job.save(update_fields=["started_at", "stopped_at", "stopped_reason"])
+        return bool(
+            BackgroundJob.objects.filter(pk=self.job.pk).update(
+                started_at=self.job.started_at, stopped_at=None, stopped_reason=None
+            )
+        )
 
     def release(self):
+        """
+        Let go of the grip. Silent when the row is gone.
+
+        Also called from the failure path, where an exception about the job
+        having been deleted would replace the exception that actually matters.
+        """
         self.job.stopped_at = timezone.now()
-        self.job.save(update_fields=["stopped_at"])
+        BackgroundJob.objects.filter(pk=self.job.pk).update(
+            stopped_at=self.job.stopped_at
+        )
 
 
 class GatherInfoSource(SliceSource):

@@ -657,6 +657,54 @@ class GatherSourceTests(TestCase):
         job = BackgroundJob.objects.get(pk=subject.job.pk)
         self.assertIsNone(job.stopped_reason)
 
+    def test_a_job_deleted_under_its_slice_is_not_resurrected(self):
+        """
+        Found by the first live gather run, as an IntegrityError on the task
+        foreign key. A slice is a model call long and
+        `create_gather_info_task` replaces whatever was running over a subtree,
+        so pressing the button again mid-call deletes the job the runner holds.
+        A bare `save()` whose UPDATE matches no row **inserts** it instead --
+        putting back a job of a task that no longer exists.
+
+        The slice itself reports WORKED: it did the work, and what it wrote is
+        in the records rather than in the job row. What must not happen is the
+        row coming back.
+        """
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+
+        def delete_it(section, job):
+            BackgroundJob.objects.filter(pk=job.pk).delete()
+            return "finished"
+
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": delete_it}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            pk = subject.job.pk
+            self.assertEqual(subject.run(), Outcome.WORKED)
+
+        self.assertFalse(BackgroundJob.objects.filter(pk=pk).exists())
+
+    def test_a_job_deleted_before_its_slice_is_not_resurrected_either(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(content_essentials=["digest"])
+        )
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: "finished"}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            pk = subject.job.pk
+            BackgroundJob.objects.filter(pk=pk).delete()
+            self.assertEqual(subject.run(), Outcome.NOTHING)
+
+        self.assertFalse(BackgroundJob.objects.filter(pk=pk).exists())
+
     def test_a_job_with_no_section_is_finished_rather_than_picked_for_ever(self):
         task, _ = create_gather_info_task(
             self.root, needs(content_essentials=["digest"])

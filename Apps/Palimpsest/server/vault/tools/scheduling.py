@@ -230,6 +230,22 @@ def reset_job_to(job, phase):
     The cursors go back to None rather than to [], because None means "not yet
     seeded" and [] means "done" -- the seeding is lazy so that a job can be
     created before anyone has counted the work in its section.
+
+    **Written through the queryset, not through `save()`**, and that is not
+    housekeeping. The row can be gone by the time a slice writes it back:
+    `create_gather_info_task` replaces whatever was running over a subtree, so
+    somebody pressing the button again deletes the job the runner is holding --
+    a slice is a model call long. A bare `save()` whose UPDATE matches no row
+    falls through to an **INSERT** and puts the row back, which is how a live run
+    found this: a job of a deleted task, reinserted, failing on the task foreign
+    key. `save(update_fields=...)` raises `NotUpdated` instead, which is no
+    better here, because Django raises it inside its own
+    `atomic(savepoint=False)` and that marks any surrounding transaction for
+    rollback -- an error that poisons the caller's transaction is not a
+    recoverable one. An `UPDATE` that matches nothing is simply an update of
+    nothing, which is the truth of the situation.
+
+    Returns whether the row was still there.
     """
     job.gather_info_status["phase"] = phase
     job.gather_info_status["remaining_blocks"] = None
@@ -237,7 +253,13 @@ def reset_job_to(job, phase):
     job.gather_info_status["pyramid_attempts"] = None
     job.started_at = None
     job.stopped_at = None
-    job.save()
+    return bool(
+        BackgroundJob.objects.filter(pk=job.pk).update(
+            gather_info_status=job.gather_info_status,
+            started_at=None,
+            stopped_at=None,
+        )
+    )
 
 
 def advance_phase(job):
@@ -260,7 +282,11 @@ def advance_phase(job):
     job.finished_at = timezone.now()
     job.started_at = None
     job.stopped_at = None
-    job.save()
+    # Through the queryset, for the reason reset_job_to gives: a job deleted
+    # under the slice that finished it must not be put back.
+    BackgroundJob.objects.filter(pk=job.pk).update(
+        finished_at=job.finished_at, started_at=None, stopped_at=None
+    )
     return None
 
 
