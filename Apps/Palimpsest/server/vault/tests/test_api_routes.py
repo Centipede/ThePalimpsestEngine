@@ -21,6 +21,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
+from vault import views
 from vault.models import BackgroundJob, BackgroundTask
 from vault.tests import factories
 
@@ -419,26 +420,69 @@ class SearchTests(RoutesTestCase):
 
 
 class WikidataLookupTests(RoutesTestCase):
-    def test_a_search_passes_the_facet_through(self):
-        with mock.patch(
+    """
+    The parameter name is the whole of this view, and getting it wrong cost
+    weeks: it read `q`, the app sends `query`, and a search for the empty string
+    answers 200 with an empty list rather than complaining. Every test here was
+    written against `q` and passed throughout.
+    """
+
+    def search_returning(self, result=None, error=None):
+        return mock.patch(
             "vault.tools.wikidata.search",
-            return_value=({"results": [], "totalhits": 0}, None),
-        ) as search:
+            return_value=(result if error is None else None, error),
+        )
+
+    def test_the_parameter_is_the_one_the_app_sends(self):
+        """
+        `Apps/Palimpsest-Web/src/api/findings.ts` appends `query`. Asserted here
+        by name rather than by behaviour, because every behavioural test below
+        passes whatever the view happens to read -- which is how a view that read
+        only `q` kept a green suite while the app searched for the empty string.
+        The frontend is not importable from here, so this is a pin, not a check:
+        if the app's parameter ever changes, the two must move together.
+        """
+        self.assertEqual(views.LookupWikidataView.QUERY_PARAMS[0], "query")
+
+    def test_a_search_passes_the_facet_through(self):
+        with self.search_returning({"results": [], "totalhits": 0}) as search:
             response = self.client.get(
-                reverse("lookup-wikidata"), {"q": "hyde", "facet": "person"}
+                reverse("lookup-wikidata"), {"query": "hyde", "facet": "person"}
             )
         self.assertEqual(response.status_code, 200)
         search.assert_called_once_with("hyde", facet="person")
+
+    def test_the_old_servers_aliases_are_still_read(self):
+        for name in ("term", "q"):
+            with self.subTest(parameter=name):
+                with self.search_returning({"results": [], "totalhits": 0}) as search:
+                    response = self.client.get(
+                        reverse("lookup-wikidata"), {name: "hyde"}
+                    )
+                self.assertEqual(response.status_code, 200)
+                search.assert_called_once_with("hyde", facet=None)
+
+    def test_nothing_to_look_up_is_a_400_rather_than_an_empty_list(self):
+        """
+        The 200 with an empty list is what made a wrong parameter name
+        invisible: nothing in the log, nothing in the console, no result ever.
+        """
+        for params in ({}, {"query": "   "}, {"querty": "hyde"}):
+            with self.subTest(params=params):
+                with self.search_returning({"results": [], "totalhits": 0}) as search:
+                    response = self.client.get(reverse("lookup-wikidata"), params)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("?query=", response.json()["detail"])
+                search.assert_not_called()
 
     def test_an_outage_answers_503_not_500(self):
         """
         Nothing is wrong with this server, and the message says so -- so the
         reader knows to try again rather than report a bug.
         """
-        with mock.patch(
-            "vault.tools.wikidata.search",
-            return_value=(None, "The Wikidata lookup is unavailable: timed out"),
+        with self.search_returning(
+            error="The Wikidata lookup is unavailable: timed out"
         ):
-            response = self.client.get(reverse("lookup-wikidata"), {"q": "hyde"})
+            response = self.client.get(reverse("lookup-wikidata"), {"query": "hyde"})
         self.assertEqual(response.status_code, 503)
         self.assertIn("unavailable", response.json()["error"])

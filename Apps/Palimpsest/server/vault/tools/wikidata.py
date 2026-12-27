@@ -86,8 +86,12 @@ def search(query, facet=None, limit=20):
         return {"results": [], "totalhits": 0}, None
 
     srsearch = query
+    filter_qid = None
     if facet in ("person", "people"):
-        srsearch = f"{query}:P31=Q5"
+        # Wikidata's own "instance of human" shortcut, which travels inside the
+        # search string rather than as a parameter of its own.
+        filter_qid = "Q5"
+        srsearch = f"{query}:P31={filter_qid}"
 
     try:
         data = _get(
@@ -121,6 +125,11 @@ def search(query, facet=None, limit=20):
             "pageid": hit.get("pageid"),
         }
         for hit in search_results
+        # The filter's own target comes back as a hit, because the filter rides
+        # inside the search string: a person search answers with "human" (Q5)
+        # first, every time. A curator offered "Link to this" beside it has been
+        # offered a mistake. Only the exact QID the filter names is dropped.
+        if hit["title"] != filter_qid
     ]
     totalhits = (data["query"].get("searchinfo") or {}).get("totalhits", 0)
     return {"results": results, "totalhits": totalhits}, None
