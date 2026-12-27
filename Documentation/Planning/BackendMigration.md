@@ -1770,7 +1770,7 @@ having the runner to write them for.
    The pure halves they needed are `vault/tools/scheduling.py` (phase planning, task and job
    creation) and `vault/tools/scanning.py` (the candidate queryset, the task, the frontier) — both
    model-free, like everything else in `vault/tools/`.
-5. **The phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
+5. **DONE — the phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
    a section whose blocks are summarised but not clustered reports exactly that.
    `vault/runner/gather.py` carries a `PHASES` mapping of phase name to the function that walks one
    slice of it, and `next_subject()` offers only jobs whose phase is a key of it. A job at a phase
@@ -1938,7 +1938,41 @@ having the runner to write them for.
    configuration — which is the owner's decision, not a migration step. It was probed instead
    against a section built for the purpose in the local database and rolled back.
 
-   Still queued: `section_essentials_pyramid` (~870 lines, planner half already migrated).
+   **Six of six: `section_essentials_pyramid`**, and with it step 5 is done. The planner half was
+   migrated in November and is what the status endpoint already answered from; what landed now is
+   the ascent-context rendering, which is pure and went beside it in `vault/tools/pyramid.py`, and
+   the two calls, which went in `vault/tools/generating/pyramid.py`. A down step is the ordinary
+   essentials call with the ascent text added, so it is dispatched rather than written again; an up
+   step is this module's own.
+
+   **One step per slice, and the phase keeps no itinerary.** The walk is rebuilt from the live tree
+   every slice and asked one question — what is the next step still needed? — which is what lets it
+   survive its task being replaced, notice sections added or moved underneath it, and get the
+   prerequisite right without a second place to get it wrong: a section's up step simply cannot be
+   the first needed step until everything in its subtree is settled or abandoned.
+
+   What the job does carry is `pyramid_attempts`, and the one decision worth recording is that it is
+   written **before** the call, not after. A slice killed mid-call — by the deadline, by a restart,
+   by the machine — must still have counted its attempt, or a step that always times out is retried
+   without limit. That is the expensive shape of the bug rather than the visible one.
+
+   Three rules came across unchanged because each was already paid for: a section with no text of
+   its own has no down step at all (there is nothing to write a representation *from* — only the up
+   step that synthesises its children); an absorb that had to work around a child with no
+   representation writes its record but **not** its flag, because a parent with no summary is worse
+   for search and for the ascent than one built from most of its children, and the unset flag is
+   what gets it repaired later; and a vacuous child — no text, no children — is not a gap, because
+   it can never acquire a representation and would otherwise hold its parent's flag hostage for
+   ever.
+
+   `run_pyramid_step` never raises, which is the whole reason it is a function. It re-raises
+   `BaseException` and only `BaseException`: the slice deadline is not a failure of the step and
+   must not spend one of its three attempts. That is the §14 rule applied in the one place where
+   catching broadly is still correct.
+
+   Verified live on `pol-rus1/main.del2.kap2`, whose report said one step remained: the up step
+   synthesised its three absorbed subsections into a Danish subtree representation, kept `own_*`
+   exactly as the down step left it, and set the `absorbed` flag.
 
    **Queued was right and silent was not.** The first person to press the button on the finished
    runner got a task, eight jobs and a log holding one line: "advisory lock taken". Nothing was

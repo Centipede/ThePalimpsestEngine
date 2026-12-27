@@ -11,9 +11,11 @@ runner that can do that phase. The alternative, offering it and failing, would
 burn three attempts and then advance the job past work nobody did, which reads in
 the pane as a finished section that is not finished.
 
-That set grows one entry at a time as §14's step 5 lands. Five of the six are
-in, in December 2026; only `section_essentials_pyramid` is still queued, and
-`_report_what_is_waiting` says so once per phase.
+That set grew one entry at a time as §14's step 5 landed, and since December
+2026 it holds all six: every phase a task can be planned with is walked here.
+`_report_what_is_waiting` stays, because a phase added later is queued rather
+than silent, and because a task written by an older version of this code can
+name a phase this one does not have.
 
 **A phase function has three answers, not two.** `finished` and `not_finished`
 were enough while a phase could only progress or raise. They are not enough for a
@@ -35,6 +37,7 @@ import logging
 
 from django.db.models import Count
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from service.runner.sources import Outcome, SliceSource, Subject
 from vault.models import (
@@ -46,6 +49,7 @@ from vault.models import (
 from vault.tools import manifests, scheduling
 from vault.tools.generating import blocks as generating_blocks
 from vault.tools.generating import findings as generating_findings
+from vault.tools.generating import pyramid as generating_pyramid
 from vault.tools.generating import sectionfindings as generating_sectionfindings
 from vault.tools.generating import essentials as generating_essentials
 from vault.tools.pyramid import PyramidWalk
@@ -233,6 +237,71 @@ def phase_blocks_find_facets(section, job):
     return "not_finished"
 
 
+def phase_section_essentials_pyramid(section, job):
+    """
+    One step of the continuation pyramid per slice: down into a section, or up
+    out of one.
+
+    **The phase keeps no itinerary, by design.** `PyramidWalk` is rebuilt from
+    the live tree every slice and asked one question -- what is the next step
+    still needed? -- which is what lets a walk survive its task being replaced,
+    notice sections added or moved underneath it, and get the prerequisite right
+    without a second place to get it wrong: a section's up step simply cannot be
+    the first needed step until everything inside its subtree is settled.
+
+    The one thing that *is* carried in the job is `pyramid_attempts`, and it is
+    not a cursor: it is how many times each step has run **this run**, which is
+    what bounds a step that always fails at three attempts rather than for ever.
+    It is written **before** the call, not after, so a slice killed mid-call --
+    by the deadline, by a restart, by the machine -- still counted its attempt.
+    Counting after would let a step that times out be retried without limit,
+    which is the expensive shape of this bug rather than the visible one.
+
+    Only one job of a task walks the pyramid: `phase_applies` gives it to the job
+    whose section is the task's pyramid root, so a book-wide run is one job
+    taking one step per slice rather than every job discovering it has nothing to
+    do.
+    """
+    task_info = job.of_task.gather_info or {}
+    status = job.gather_info_status or {}
+
+    started_at = task_info.get("pyramid_started_at")
+    if isinstance(started_at, str):
+        started_at = parse_datetime(started_at)
+
+    walk = PyramidWalk.for_root(
+        section,
+        run_started_at=started_at,
+        force=bool(task_info.get("force")),
+        needs=(task_info.get("needs", {}).get("for_sections", {}) or {}).get(
+            "essentials"
+        ),
+        attempts=status.get("pyramid_attempts") or {},
+    )
+
+    step = walk.next_step()
+    if step is None:
+        # Either the subtree is done, or what is left has been abandoned for this
+        # run -- three attempts each. The flags of an abandoned step stay unset,
+        # so a later run picks it up; the job must not sit here waiting for it.
+        return "finished"
+
+    walk.note_attempt(step)
+    status["pyramid_attempts"] = dict(walk.attempts)
+    job.gather_info_status = status
+    job.save(update_fields=["gather_info_status"])
+
+    worked = generating_pyramid.run_pyramid_step(walk, step)
+    logger.info(
+        "gather-info (pyramid): %s step %s over %s%s.",
+        "did" if worked else "could not do",
+        step.key,
+        section.path_full,
+        "" if worked else f" (attempt {walk.attempts[step.key]})",
+    )
+    return "not_finished"
+
+
 def phase_section_find_facets(section, job):
     """
     One facet of the whole section per slice: the findings a paragraph cannot
@@ -405,16 +474,15 @@ def phase_section_essentials(section, job):
 #: The phases this runner can walk: phase name -> the function that walks one
 #: slice of it, `(section, job) -> "finished" | "not_finished" | "deferred"`.
 #:
-#: One entry per phase whose counterpart in `vault/tools/generating/` exists. The
-#: six names are the `JobGatherInfoStatus.phase` values, and the five still
-#: missing are:
-#:
-#:   section_essentials_pyramid
+#: One entry per phase whose counterpart in `vault/tools/generating/` exists.
+#: The six names are the `JobGatherInfoStatus.phase` values, and since December
+#: 2026 all six are here.
 PHASES = {
     "blocks_find_facets": phase_blocks_find_facets,
     "blocks_summarize": phase_blocks_summarize,
     "section_cluster_findings": phase_section_cluster_findings,
     "section_essentials": phase_section_essentials,
+    "section_essentials_pyramid": phase_section_essentials_pyramid,
     "section_find_facets": phase_section_find_facets,
 }
 

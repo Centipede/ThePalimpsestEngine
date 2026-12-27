@@ -24,10 +24,12 @@ it -- which do not exist until those subtrees have been walked. Two separate
 passes over the tree cannot produce them.
 
 **What is here is the arithmetic; the writing is not.** `PyramidWalk` answers
-"what is the next step still needed?" and `report()` turns that into the status
-the maintenance screen draws. Neither makes a model call, which is why the status
-endpoint works in this backend at all. `section_absorb`, `run_pyramid_step` and
-the ascent-context rendering stayed with the worker.
+"what is the next step still needed?", `build_ascent_context` works out what a
+section is written knowing, and `report()` turns the walk into the status the
+maintenance screen draws. None of it makes a model call, which is why the status
+endpoint works in this backend at all. The calls themselves --
+`section_gather_essentials` for a down step and `section_absorb` for an up one --
+live in `vault/tools/generating/`.
 
 Nothing here keeps a cursor. The itinerary is rebuilt from the live tree every
 time; the durable record of what is done is the digest row (`own_llm_summary`,
@@ -469,3 +471,168 @@ def digests_by_section(pks):
         return {}
     rows = EssentialDigest.objects.filter(in_section_id__in=pks, in_block__isnull=True)
     return {row.in_section_id: row for row in rows}
+
+
+# ---------------------------------------------------------------------------
+# The ascent: what a section is written knowing
+# ---------------------------------------------------------------------------
+
+#: Per-level character budgets. The broad levels summarise whole parts of the
+#: book and would otherwise crowd out the section actually being written about;
+#: the level just above the target matters most, so it is the most generous.
+ASCENT_BUDGET_BROAD = 1800
+ASCENT_BUDGET_LOCAL = 5000
+ASCENT_BUDGET_OWN = 6000
+
+#: Preceding siblings kept per level, the nearest ones.
+ASCENT_MAX_SIBLINGS = 8
+
+
+def clip(text, limit):
+    """
+    Cut to a budget, **visibly**. A model told that something was cut will not
+    treat the fragment as the whole of what that part of the book established.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + " […truncated]"
+
+
+@dataclass
+class AscentLevel:
+    """One level of the pyramid: an ancestor's own text, and what precedes the
+    way down to the section being written."""
+
+    depth: int
+    ancestor: PyramidNode
+    toward: PyramidNode
+    own_text: Optional[str]
+    preceding: List[tuple]
+    omitted: int = 0
+
+    @property
+    def is_empty(self):
+        return not self.own_text and not any(text for _node, text in self.preceding)
+
+
+def build_ascent_context(tree, node):
+    """
+    The pyramid for one section: broad to local, one level per ancestor.
+
+    For each proper ancestor two things are collected: what that ancestor's own
+    text established, and the absorbed representations of its children that come
+    *before* the way down to the section. The last level is therefore the
+    section's own parent and its preceding siblings, which is the most local
+    context there is.
+
+    **What is deliberately not here**: anything that comes after the section, and
+    an ancestor's own absorbed representation -- which stands for a subtree
+    containing the section itself, and would hand the section a summary of its
+    own text before it has been written.
+    """
+    chain = tree.chain_to(node)
+    wanted, plans = set(), []
+
+    for index, ancestor in enumerate(chain):
+        toward = chain[index + 1] if index + 1 < len(chain) else node
+        siblings = ancestor.children
+        try:
+            cut = next(
+                i for i, child in enumerate(siblings) if child.pk == toward.pk
+            )
+        except StopIteration:
+            # The way down is not among the children it was reached through: the
+            # tree changed under us, or path and path_full disagree. Take nothing
+            # rather than guess.
+            cut = 0
+        preceding = siblings[:cut]
+        omitted = max(0, len(preceding) - ASCENT_MAX_SIBLINGS)
+        if omitted:
+            preceding = preceding[-ASCENT_MAX_SIBLINGS:]
+
+        plans.append((ancestor, toward, preceding, omitted))
+        wanted.add(ancestor.pk)
+        wanted.update(sibling.pk for sibling in preceding)
+
+    digests = digests_by_section(wanted)
+
+    return [
+        AscentLevel(
+            depth=index + 1,
+            ancestor=ancestor,
+            toward=toward,
+            own_text=own_representation(digests.get(ancestor.pk)),
+            preceding=[
+                (sibling, subtree_representation(digests.get(sibling.pk)))
+                for sibling in preceding
+            ],
+            omitted=omitted,
+        )
+        for index, (ancestor, toward, preceding, omitted) in enumerate(plans)
+    ]
+
+
+def _level_heading(level, book):
+    """At the top of the tree the ancestor is the book's own root section, so
+    name the book instead."""
+    if level.ancestor.parent is None:
+        return f'the book "{book.title}"'
+    return f'"{level.ancestor.label}"'
+
+
+def _render_level(level, book, budget):
+    lines = []
+    where = _level_heading(level, book)
+
+    if level.own_text:
+        lines.append(f"## Own text of {where}")
+        lines.append(clip(level.own_text, ASCENT_BUDGET_OWN))
+        lines.append("")
+
+    if level.preceding:
+        lines.append(
+            f'## Parts of {where} preceding "{level.toward.label}" '
+            "(each stands for its whole subtree)"
+        )
+        if level.omitted:
+            lines.append(f"... [{level.omitted} earlier part(s) omitted] ...")
+        for sibling, text in level.preceding:
+            if text:
+                lines.append(f"[{sibling.label}]")
+                lines.append(clip(text, budget))
+            else:
+                lines.append(f"[{sibling.label} - no representation available]")
+            lines.append("")
+
+    return lines
+
+
+def render_ascent_context(levels, book):
+    """
+    Lay the levels out broadest first, with the section's own parent under its
+    own heading.
+
+    The headings are in English although the representations themselves are in
+    the book's language: they are scaffolding for the model, like the field
+    names of a schema, and the prompt is explicit that every field it writes
+    stays in the language of the source.
+    """
+    levels = [level for level in levels if not level.is_empty]
+    if not levels:
+        return ""
+
+    broad, local = levels[:-1], levels[-1]
+    out = []
+
+    if broad:
+        out.append("=== BOOK CONTEXT (broad to local) ===")
+        out.append("")
+        for level in broad:
+            out.extend(_render_level(level, book, ASCENT_BUDGET_BROAD))
+
+    out.append("=== LOCAL CONTEXT ===")
+    out.append("")
+    out.extend(_render_level(local, book, ASCENT_BUDGET_LOCAL))
+
+    return "\n".join(out).rstrip()

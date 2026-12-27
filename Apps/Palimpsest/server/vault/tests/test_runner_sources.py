@@ -497,12 +497,30 @@ class GatherSourceTests(TestCase):
         cls.book = factories.make_book(sections=2)
         cls.root = cls.book.sections.get(path_full="main")
 
+    def park_at(self, phase):
+        """
+        A job sitting at a phase this runner has no function for.
+
+        Since all six planned phases are now walked, the case has to be made
+        rather than planned -- and it is still a real one: a task written by
+        another version of this code can name a phase this one does not have, and
+        a phase added to the planner before its tool lands reaches here too.
+        """
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["digest"])
+        )
+        for job in task.jobs.all():
+            status = job.gather_info_status
+            status["phase"] = phase
+            job.gather_info_status = status
+            job.save(update_fields=["gather_info_status"])
+        return task
+
     def test_only_a_phase_with_a_tool_behind_it_is_offered(self):
         """
-        The honest state of §14 step 5, which is now one of six. A job whose
-        phase this runner cannot walk is left queued -- which is what it is --
-        rather than offered and failed, which would burn three attempts and then
-        advance the job past work nobody did.
+        A job whose phase this runner cannot walk is left queued -- which is
+        what it is -- rather than offered and failed, which would burn three
+        attempts and then advance the job past work nobody did.
         """
         self.assertEqual(
             sorted(gather.PHASES),
@@ -511,11 +529,11 @@ class GatherSourceTests(TestCase):
                 "blocks_summarize",
                 "section_cluster_findings",
                 "section_essentials",
+                "section_essentials_pyramid",
                 "section_find_facets",
             ],
         )
-        # The pyramid: planned, and the one phase nothing walks yet.
-        create_gather_info_task(self.root, needs(section_essentials=["absorbed"]))
+        self.park_at("section_translate")
         self.assertTrue(BackgroundJob.objects.exists())
         self.assertIsNone(gather.GatherInfoSource().next_subject())
 
@@ -537,25 +555,26 @@ class GatherSourceTests(TestCase):
         Because the alternative was silence, and somebody hit it: a task, eight
         jobs, and a runner log with nothing in it but "advisory lock taken".
         """
-        create_gather_info_task(self.root, needs(section_essentials=["absorbed"]))
+        self.park_at("section_translate")
         source = gather.GatherInfoSource()
 
         with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
             self.assertIsNone(source.next_subject())
 
         said = "\n".join(logged.output)
-        self.assertIn("queued at phase 'section_essentials_pyramid'", said)
+        self.assertIn("queued at phase 'section_translate'", said)
         self.assertIn("not built", said)
         self.assertIn(
             "Implemented phases: blocks_find_facets, blocks_summarize, "
-            "section_cluster_findings, section_essentials, section_find_facets",
+            "section_cluster_findings, section_essentials, "
+            "section_essentials_pyramid, section_find_facets",
             said,
         )
 
     def test_it_says_so_once_and_not_once_a_tick(self):
         # A line every twenty seconds for as long as the task exists would be
         # worse than the silence it replaces.
-        create_gather_info_task(self.root, needs(section_essentials=["absorbed"]))
+        self.park_at("section_translate")
         source = gather.GatherInfoSource()
 
         with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
@@ -1104,6 +1123,147 @@ class BlocksFindFacetsSliceTests(NoProviderCalls, TestCase):
         for _ in range(2):
             gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
 
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        before = subject.fingerprint()
+        subject.run()
+        after = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).fingerprint()
+
+        self.assertNotEqual(before, after)
+
+
+@WITH_KEY
+class PyramidSliceTests(NoProviderCalls, TestCase):
+    """
+    One pyramid step per slice, and the bookkeeping that bounds a bad one.
+
+    The phase keeps no itinerary: the walk is rebuilt from the live tree every
+    slice. What the job carries is `pyramid_attempts`, and it is written
+    **before** the call -- a slice killed mid-call still counted its attempt,
+    which is what stops a step that always times out from being retried for ever.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.book = factories.make_book(sections=1)
+        self.root = self.book.sections.get(path_full="main")
+        self.steps = []
+        patcher = mock.patch.object(
+            gather.generating_pyramid, "run_pyramid_step", self._step
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.worked = True
+
+    def _step(self, walk, step):
+        self.steps.append(step.key)
+        if self.worked:
+            # Write the durable marker the walk reads, so the itinerary moves on.
+            if step.kind == "down":
+                factories.make_digest(step.node.section, own=True)
+                factories.make_manifest(
+                    step.node.section, essentials=["digest", "outline"]
+                )
+            else:
+                factories.make_digest(step.node.section, absorbed=True)
+                factories.make_manifest(
+                    step.node.section, essentials=["digest", "outline", "absorbed"]
+                )
+        return self.worked
+
+    def a_job(self):
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["absorbed"])
+        )
+        return task.jobs.get(in_section=self.root)
+
+    def slices(self, job, limit=12):
+        for _ in range(limit):
+            if not BackgroundJob.objects.filter(pk=job.pk).exists():
+                break
+            gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+    def test_only_the_root_job_walks_the_pyramid(self):
+        """
+        Every job of the task is at this phase, but `phase_applies` gives the
+        walk to the root's -- a book-wide run is one job taking one step per
+        slice, not every job discovering it has nothing to do.
+        """
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["absorbed"])
+        )
+        self.assertEqual(task.jobs.count(), 2)
+
+        offered = []
+        for _ in range(3):
+            subject = gather.GatherInfoSource().next_subject()
+            if subject is None:
+                break
+            offered.append(str(subject.job.in_section.path_full))
+            subject.run()
+
+        self.assertEqual(set(offered), {"main"})
+
+    def test_one_slice_takes_one_step_down_the_tree(self):
+        """
+        The first step is the chapter, not the root: a section with no text of
+        its own has nothing to write a representation *from*, so it has no down
+        step at all -- only the up step that synthesises its children.
+        """
+        job = self.a_job()
+        outcome = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertEqual(self.steps, ["down:main.ch1"])
+
+    def test_the_walk_goes_down_then_up_and_the_job_finishes(self):
+        job = self.a_job()
+        self.slices(job)
+
+        self.assertEqual(self.steps, ["down:main.ch1", "up:main"])
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+
+    def test_the_attempt_is_counted_before_the_call_not_after(self):
+        """
+        A slice killed mid-call -- by the deadline, by a restart -- must still
+        have counted. Counting afterwards would let a step that always times out
+        be retried without limit, which costs money quietly.
+        """
+        job = self.a_job()
+        seen = {}
+
+        def record(walk, step):
+            seen["attempts"] = dict(
+                BackgroundJob.objects.get(pk=job.pk).gather_info_status[
+                    "pyramid_attempts"
+                ]
+            )
+            return False
+
+        with mock.patch.object(gather.generating_pyramid, "run_pyramid_step", record):
+            gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(seen["attempts"], {"down:main.ch1": 1})
+
+    def test_a_step_that_always_fails_is_abandoned_after_three_attempts(self):
+        """
+        And the phase then finishes rather than sitting on it: the flags of an
+        abandoned step stay unset, so a later run picks it up.
+        """
+        self.worked = False
+        job = self.a_job()
+        self.slices(job)
+
+        self.assertEqual(self.steps.count("down:main.ch1"), 3)
+        self.assertEqual(self.steps.count("up:main"), 3)
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+
+    def test_the_fingerprint_moves_on_a_step_that_writes_no_cursor(self):
+        """
+        A down step changes nothing a cursor can see -- the itinerary is
+        recomputed every tick -- so without the pyramid term in the fingerprint
+        the watchdog stops the phase on its third step, every time.
+        """
+        job = self.a_job()
         subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
         before = subject.fingerprint()
         subject.run()
