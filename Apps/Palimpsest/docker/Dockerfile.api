@@ -26,12 +26,18 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # bind-mounted in development: on Linux a mismatch makes collectstatic fail with
 # a permission error that looks like a Django problem. Match your own id -u
 # there; on Docker Desktop the default is fine.
+#
+# The three directories must exist here, owned by app, BEFORE a named volume is
+# mounted over them: Docker seeds an empty named volume from the image's own
+# directory, ownership included, and a volume with no such directory behind it
+# is created owned by root. /srv/run is the runner's heartbeat, and it fails
+# with "Permission denied" on the first tick if this list forgets it.
 ARG APP_UID=9000
 ARG APP_GID=9000
 RUN groupadd -g "${APP_GID}" app \
     && useradd -u "${APP_UID}" -g "${APP_GID}" -m -s /bin/bash app \
-    && mkdir -p /srv/django-static /srv/media \
-    && chown -R app:app /srv/django-static /srv/media
+    && mkdir -p /srv/django-static /srv/media /srv/run \
+    && chown -R app:app /srv/django-static /srv/media /srv/run
 
 WORKDIR /app
 USER app

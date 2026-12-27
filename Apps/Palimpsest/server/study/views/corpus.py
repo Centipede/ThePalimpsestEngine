@@ -44,8 +44,8 @@ from rest_framework.exceptions import ParseError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from service import answering
 from study.models import Conversation, QuestionAnswer, StudyNote
-from study.tools import answering
 from vault.models import Book
 from vault.tools.corpus import materialise, operators
 from vault.tools.corpus.types import QuerysetsData

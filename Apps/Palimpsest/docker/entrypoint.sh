@@ -1,13 +1,25 @@
 #!/bin/sh
 #
-# Boot sequence for the API container. The old stack had no entrypoint at all --
-# it installed netcat-openbsd as though one were planned, then never wrote it --
-# so waiting for the database, migrating and collecting static were all manual.
+# Boot sequence for the containers built from the API image. The old stack had no
+# entrypoint at all -- it installed netcat-openbsd as though one were planned,
+# then never wrote it -- so waiting for the database, migrating and collecting
+# static were all manual.
+#
+# TWO ROLES, ONE FILE. The runner container runs the same image with a different
+# command, and must NOT migrate or collect static: two containers doing that on a
+# cold start means two concurrent `manage.py migrate` runs, and a
+# `collectstatic --clear` against the volume nginx is serving. It still needs the
+# database wait, and for the same reason the api does.
+#
+# A guard rather than a second entrypoint: the boot sequence would otherwise
+# exist twice and drift once. PALIMPSEST_ROLE defaults to `api`, so the path
+# through this file is byte-for-byte what it was before the runner existed.
 set -eu
 
 : "${POSTGRES_HOST:?POSTGRES_HOST is required}"
 : "${POSTGRES_PORT:=5432}"
 : "${PALIMPSEST_DB_MODE:=own}"
+: "${PALIMPSEST_ROLE:=api}"
 
 # --- wait for the database --------------------------------------------------
 #
@@ -23,6 +35,14 @@ set -eu
 # gunicorn with no usable database just serves 503s from /api/health/ with the
 # reason nowhere in the log.
 python -m service.dbwait
+
+# --- a runner is a guest in its own stack ------------------------------------
+if [ "${PALIMPSEST_ROLE}" = "runner" ]; then
+    echo "entrypoint: PALIMPSEST_ROLE=runner -- skipping migrate and collectstatic."
+    echo "entrypoint: the api container owns both; doing them here would race it."
+    echo "entrypoint: starting: $*"
+    exec "$@"
+fi
 
 # --- migrate, unless we are a guest in someone else's database --------------
 if [ "${PALIMPSEST_DB_MODE}" = "shared" ]; then

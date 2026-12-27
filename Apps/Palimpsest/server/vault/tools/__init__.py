@@ -6,11 +6,11 @@ openai, spacy, nltk, textdistance or any other model client.** Everything here
 runs against Postgres, which is what makes it testable, fast, and portable into
 whatever eventually replaces the worker.
 
-**One module is exempt, by name: `wikidata.py`**, which holds the only two
-outbound requests in this codebase. It is in this package because it is pure in
-the way that matters -- no model, no prompt, one documented API -- and keeping it
-here is what makes "the network lives in exactly one file" a thing you can
-check. It never imports a model client either.
+**Two modules are exempt, by name: `wikidata.py` and `wikipedia.py`**, which
+hold every outbound request in this package. They are here because they are pure
+in the way that matters -- no model, no prompt, one documented API each -- and
+keeping them here is what makes "the network lives in two named files" a thing
+you can check. Neither imports a model client.
 
 The rule exists because the old project's tool modules mixed the two halves in
 one file. `tools_section_pyramid.py` held both the itinerary planner, which is
@@ -20,18 +20,24 @@ without pulling in langchain. The split is by that boundary and no other, and it
 is checkable in one command:
 
     grep -rE 'langchain|openai|spacy|nltk|textdistance' server/vault/tools/
-    grep -rln 'import requests' server/vault/tools/     # wikidata.py, alone
+    grep -rln 'import requests' server/vault/tools/   # wikidata.py, wikipedia.py
 
-The generation half is not here yet and may never be in this process. When it
-arrives it belongs in this same package, beside its pure counterpart, under a
-name that says which half it is.
+**The generating half has arrived, and it is `generating/`** -- a sub-package
+beside the pure ones, named for which half it is, as this docstring predicted in
+November. The rule above survives it intact, because nothing in there imports a
+vendor either: every model call in this backend goes through
+`service/answering.py`, which is the one module that knows what an SDK is.
 
-**The first model call in this backend did not land here**, and that is not a
-breach of the rule. `study/tools/answering.py` asks a language model a reader's
-question about material from the library; it is study-side work, it imports no
-vault tool, and the grep above still comes back with nothing but this docstring.
-What this package gained for it is `corpus/materialise.py`, which prepares the
-material and calls nothing -- the pure counterpart, arriving first.
+That module began as `study/tools/answering.py`, and asking a reader's question
+was the first thing it did. The library's identity matching asks the same
+questions of the same provider, and `vault` may not import `study`, so in
+December 2026 it moved below both apps rather than being copied into one --
+section 5 of the migration document had left exactly this open.
+
+`wikipedia.py` is the second outbound destination in this package, beside
+`wikidata.py`: the article behind an identity's `wikipedia_url`, fetched as
+plain text for its dossier. The same exemption and the same reason -- an
+identifier resolves to a document somewhere else or it resolves to nothing.
 
 **No re-exporting from this file.** Callers import the module they mean --
 `from vault.tools import manifests`, `from vault.tools.curation import

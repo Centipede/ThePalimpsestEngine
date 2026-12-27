@@ -80,6 +80,61 @@ class RequestShapeTests(SimpleTestCase):
             get.call_args.kwargs["params"]["srsearch"], "edward hyde:P31=Q5"
         )
 
+    def test_the_filters_own_target_is_not_offered_as_a_candidate(self):
+        """
+        Because the filter rides inside the search string, Wikidata answers a
+        person search with "human" (Q5) at the top of the list, every time. The
+        curator is then offered "Link to this" beside it, which can only be a
+        mistake. Only the exact QID the filter names is dropped: a real entity
+        that happens to be called "human" is still a candidate.
+        """
+        body = {
+            "query": {
+                "search": [
+                    {
+                        "title": "Q5",
+                        "snippet": "any single member of Homo sapiens",
+                        "titlesnippet": "human",
+                        "pageid": 1,
+                    },
+                    {
+                        "title": "Q26825",
+                        "snippet": "Greek historian and geographer",
+                        "titlesnippet": "Herodotus",
+                        "pageid": 2,
+                    },
+                ],
+                "searchinfo": {"totalhits": 37},
+            }
+        }
+        with mock.patch(
+            "vault.tools.wikidata.requests.get", return_value=fake_response(body)
+        ):
+            result, error = wikidata.search("herodotus", facet="person")
+        self.assertIsNone(error)
+        self.assertEqual([hit["title"] for hit in result["results"]], ["Q26825"])
+
+    def test_q5_survives_a_search_that_did_not_filter_by_it(self):
+        """Someone searching for "human" itself gets the entity they asked for."""
+        body = {
+            "query": {
+                "search": [
+                    {
+                        "title": "Q5",
+                        "snippet": "any single member of Homo sapiens",
+                        "titlesnippet": "human",
+                        "pageid": 1,
+                    }
+                ],
+                "searchinfo": {"totalhits": 1},
+            }
+        }
+        with mock.patch(
+            "vault.tools.wikidata.requests.get", return_value=fake_response(body)
+        ):
+            result, _ = wikidata.search("human")
+        self.assertEqual([hit["title"] for hit in result["results"]], ["Q5"])
+
     def test_an_unrecognised_facet_narrows_nothing(self):
         """A facet is a hint from the reader, not a contract."""
         with mock.patch(

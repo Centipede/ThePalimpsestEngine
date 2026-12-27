@@ -18,8 +18,11 @@ from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
+from vault import views
+from vault.models import BackgroundJob, BackgroundTask
 from vault.tests import factories
 
 
@@ -52,17 +55,20 @@ class NotMigratedTests(RoutesTestCase):
         Not the generic sentence. Each of these is a button in the staff UI, and
         a reason that merely says "not migrated" has not answered the person who
         pressed it.
+
+        Two reasons used to be here and are gone: the four routes that only had
+        to write a row for a background process now do exactly that. The facet
+        editor's "draft these prompts" button went the same way in December 2026
+        -- it is a real action on the viewset now. What is left is the per-block
+        gather, kept deliberately: the pipeline gathers over six phases at three
+        levels, and a synchronous button that does one block of it no longer
+        earns its place.
         """
         cases = {
-            reverse("facet-query-populate", kwargs={"pk": self.facet.pk}): "language model",
-            reverse("section-start-gather-info", kwargs=self.section_kwargs()): "background worker",
-            reverse("section-start-essentials-pyramid", kwargs=self.section_kwargs()): "background worker",
             reverse(
                 "content-run-gather-info",
                 kwargs={**self.section_kwargs(), "blockpi": "0.p"},
             ): "language model",
-            reverse("found-identity-start-scan", kwargs={"pk": 1}): "identity scan",
-            reverse("found-identity-rebuild-dossier", kwargs={"pk": 1}): "language model",
         }
 
         client = self.as_curator()
@@ -78,7 +84,10 @@ class NotMigratedTests(RoutesTestCase):
         would say more about the system than a stranger should learn.
         """
         anonymous = APIClient()
-        url = reverse("section-start-gather-info", kwargs=self.section_kwargs())
+        url = reverse(
+            "content-run-gather-info",
+            kwargs={**self.section_kwargs(), "blockpi": "0.p"},
+        )
         self.assertEqual(anonymous.post(url, {}, format="json").status_code, 401)
 
     def test_an_unrouted_path_answers_501_with_the_path(self):
@@ -164,6 +173,62 @@ class MaintenanceRouteTests(RoutesTestCase):
         response = self.as_curator().get(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b"")
+
+    def test_a_scan_is_reported_with_the_name_of_who_is_being_looked_for(self):
+        """
+        "match-identity" over a list of chapter rows says nothing about which
+        person is being looked for, and a scan has no title.
+        """
+        facet = factories.make_facet()
+        identity = factories.make_identity(facet=facet, name="Edward Hyde")
+        task = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.MATCH_IDENTITY,
+            for_identity=identity,
+            in_book=self.book,
+            match_identity={"phase": "scanning", "note": None},
+        )
+        BackgroundJob.objects.create(
+            of_task=task,
+            in_section=self.book.sections.get(path_full="main.ch1"),
+            match_identity_status={"remaining_context_ids": [7, 8]},
+        )
+
+        url = reverse("section-active-background-task", kwargs=self.section_kwargs())
+        payload = self.as_curator().get(url).json()
+        self.assertEqual(payload["goal"], "match-identity")
+        self.assertEqual(payload["identity_name"], "Edward Hyde")
+        self.assertEqual(payload["match_identity"]["phase"], "scanning")
+        self.assertEqual(
+            payload["jobs"][0]["match_identity_status"]["remaining_context_ids"],
+            [7, 8],
+        )
+
+    def test_a_scan_queued_over_a_book_does_not_hide_the_run_in_this_section(self):
+        """
+        `-started_at` puts NULLs first in Postgres, and a scan's jobs are never
+        started one at a time -- so the old ordering showed an idle scan instead
+        of the gather-info run actually working here.
+        """
+        section = self.book.sections.get(path_full="main.ch1")
+        facet = factories.make_facet()
+        identity = factories.make_identity(facet=facet, name="Edward Hyde")
+        scan = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.MATCH_IDENTITY,
+            for_identity=identity,
+            in_book=self.book,
+        )
+        BackgroundJob.objects.create(of_task=scan, in_section=section)
+
+        gathering = BackgroundTask.objects.create(
+            goal=BackgroundTask.Goal.GATHER_INFO, title="Gathering"
+        )
+        BackgroundJob.objects.create(
+            of_task=gathering, in_section=section, started_at=timezone.now()
+        )
+
+        url = reverse("section-active-background-task", kwargs=self.section_kwargs())
+        payload = self.as_curator().get(url).json()
+        self.assertEqual(payload["goal"], "gather-info")
 
     def test_the_pyramid_status_reports_without_making_a_model_call(self):
         url = reverse("section-pyramid-status", kwargs=self.section_kwargs())
@@ -355,26 +420,69 @@ class SearchTests(RoutesTestCase):
 
 
 class WikidataLookupTests(RoutesTestCase):
-    def test_a_search_passes_the_facet_through(self):
-        with mock.patch(
+    """
+    The parameter name is the whole of this view, and getting it wrong cost
+    weeks: it read `q`, the app sends `query`, and a search for the empty string
+    answers 200 with an empty list rather than complaining. Every test here was
+    written against `q` and passed throughout.
+    """
+
+    def search_returning(self, result=None, error=None):
+        return mock.patch(
             "vault.tools.wikidata.search",
-            return_value=({"results": [], "totalhits": 0}, None),
-        ) as search:
+            return_value=(result if error is None else None, error),
+        )
+
+    def test_the_parameter_is_the_one_the_app_sends(self):
+        """
+        `Apps/Palimpsest-Web/src/api/findings.ts` appends `query`. Asserted here
+        by name rather than by behaviour, because every behavioural test below
+        passes whatever the view happens to read -- which is how a view that read
+        only `q` kept a green suite while the app searched for the empty string.
+        The frontend is not importable from here, so this is a pin, not a check:
+        if the app's parameter ever changes, the two must move together.
+        """
+        self.assertEqual(views.LookupWikidataView.QUERY_PARAMS[0], "query")
+
+    def test_a_search_passes_the_facet_through(self):
+        with self.search_returning({"results": [], "totalhits": 0}) as search:
             response = self.client.get(
-                reverse("lookup-wikidata"), {"q": "hyde", "facet": "person"}
+                reverse("lookup-wikidata"), {"query": "hyde", "facet": "person"}
             )
         self.assertEqual(response.status_code, 200)
         search.assert_called_once_with("hyde", facet="person")
+
+    def test_the_old_servers_aliases_are_still_read(self):
+        for name in ("term", "q"):
+            with self.subTest(parameter=name):
+                with self.search_returning({"results": [], "totalhits": 0}) as search:
+                    response = self.client.get(
+                        reverse("lookup-wikidata"), {name: "hyde"}
+                    )
+                self.assertEqual(response.status_code, 200)
+                search.assert_called_once_with("hyde", facet=None)
+
+    def test_nothing_to_look_up_is_a_400_rather_than_an_empty_list(self):
+        """
+        The 200 with an empty list is what made a wrong parameter name
+        invisible: nothing in the log, nothing in the console, no result ever.
+        """
+        for params in ({}, {"query": "   "}, {"querty": "hyde"}):
+            with self.subTest(params=params):
+                with self.search_returning({"results": [], "totalhits": 0}) as search:
+                    response = self.client.get(reverse("lookup-wikidata"), params)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("?query=", response.json()["detail"])
+                search.assert_not_called()
 
     def test_an_outage_answers_503_not_500(self):
         """
         Nothing is wrong with this server, and the message says so -- so the
         reader knows to try again rather than report a bug.
         """
-        with mock.patch(
-            "vault.tools.wikidata.search",
-            return_value=(None, "The Wikidata lookup is unavailable: timed out"),
+        with self.search_returning(
+            error="The Wikidata lookup is unavailable: timed out"
         ):
-            response = self.client.get(reverse("lookup-wikidata"), {"q": "hyde"})
+            response = self.client.get(reverse("lookup-wikidata"), {"query": "hyde"})
         self.assertEqual(response.status_code, 503)
         self.assertIn("unavailable", response.json()["error"])

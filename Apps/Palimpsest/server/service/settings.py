@@ -221,5 +221,14 @@ LOGGING = {
     "root": {"handlers": ["console"], "level": env.text("DJANGO_LOG_LEVEL", "INFO")},
     "loggers": {
         "django.db.backends": {"level": "INFO", "handlers": ["console"], "propagate": False},
+        # The provider SDK and its HTTP stack set their own loggers to DEBUG, and
+        # `root` cannot hold them back: a logger's own level decides whether a
+        # record is created at all, and root's handler then emits whatever
+        # arrives. Unpinned, one model call writes a dozen lines -- including the
+        # response's `Set-Cookie` header -- and the runner makes a call a second.
+        **{
+            name: {"level": "WARNING", "handlers": ["console"], "propagate": False}
+            for name in ("openai", "httpx", "httpcore", "httpx2", "httpcore2")
+        },
     },
 }

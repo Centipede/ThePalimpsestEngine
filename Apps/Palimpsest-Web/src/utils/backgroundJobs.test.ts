@@ -1,12 +1,25 @@
 import { describe, it, expect } from 'vitest';
-import { ROOT_LABEL, buildJobRows, describeStopReason, jobGlyph, jobState, taskRootPath } from './backgroundJobs';
-import type { BackgroundJob } from '../types/library';
+import {
+    ROOT_LABEL,
+    buildJobRows,
+    describeGoal,
+    describeScan,
+    describeStalledPhases,
+    describeStopReason,
+    jobGlyph,
+    jobState,
+    remainingContexts,
+    taskRootPath,
+} from './backgroundJobs';
+import type { BackgroundJob, BackgroundTask } from '../types/library';
 
 interface JobStamps {
     started?: string | null;
     stopped?: string | null;
     finished?: string | null;
     reason?: string | null;
+    /** An identity scan's cursor: undefined leaves it null, as a gather-info job has it. */
+    remaining?: number[] | null;
 }
 
 function job(id: number, inSection: string, stamps: JobStamps = {}): BackgroundJob {
@@ -22,6 +35,23 @@ function job(id: number, inSection: string, stamps: JobStamps = {}): BackgroundJ
             remaining_blocks: null,
             remaining_facets: null,
         },
+        match_identity_status: stamps.remaining === undefined
+            ? null
+            : { remaining_context_ids: stamps.remaining },
+    };
+}
+
+function scanTask(state: BackgroundTask['match_identity']): BackgroundTask {
+    return {
+        id: 1,
+        goal: 'match-identity',
+        title: null,
+        language_target: '',
+        identity_name: 'Edward Hyde',
+        match_identity: state,
+        last_sliced_at: null,
+        implemented_phases: [],
+        jobs: [],
     };
 }
 
@@ -152,5 +182,79 @@ describe('buildJobRows', () => {
         const rows = buildJobRows([job(1, 'main.kap1'), job(2, 'other.kap9')]);
         const stray = rows.find((row) => row.job.id === 2);
         expect(stray).toMatchObject({ label: 'other.kap9', depth: 0 });
+    });
+});
+
+describe('describeGoal', () => {
+    it('spells out the goals the server sends as slugs', () => {
+        expect(describeGoal('gather-info')).toBe('Gathering information');
+        expect(describeGoal('match-identity')).toBe('Looking for one identity');
+    });
+
+    it('shows an unknown goal as itself rather than hiding it', () => {
+        expect(describeGoal('something-new')).toBe('something-new');
+    });
+});
+
+describe('describeScan', () => {
+    it('says nothing about a task that is not a scan', () => {
+        expect(describeScan({ ...scanTask(null), goal: 'gather-info' })).toBe('');
+    });
+
+    it('prefers the runner\'s own note to anything it would say itself', () => {
+        // The note is why a scan parked, and it is written for a person to read.
+        const note = 'Every chapter within reach has been looked at.';
+        expect(describeScan(scanTask({ phase: 'dormant', note }))).toBe(note);
+    });
+
+    it('describes the dossier phase as reading up, not as scanning', () => {
+        expect(describeScan(scanTask({ phase: 'build_dossier' }))).toContain('Reading up');
+    });
+
+    it('counts how far out the frontier has reached', () => {
+        expect(describeScan(scanTask({ phase: 'scanning', frontier: { radius: 2 } })))
+            .toContain('2 step(s) out');
+        expect(describeScan(scanTask({ phase: 'scanning', frontier: { radius: 0 } })))
+            .toContain('the chapter it started in');
+    });
+});
+
+describe('remainingContexts', () => {
+    it('tells "not counted yet" apart from "none left"', () => {
+        // The seeding is lazy: a chapter the runner has not opened reports neither.
+        expect(remainingContexts(job(1, 'main.ch1'))).toBeNull();
+        expect(remainingContexts(job(2, 'main.ch1', { remaining: null }))).toBeNull();
+        expect(remainingContexts(job(3, 'main.ch1', { remaining: [] }))).toBe(0);
+        expect(remainingContexts(job(4, 'main.ch1', { remaining: [7, 8] }))).toBe(2);
+    });
+});
+
+describe('describeStalledPhases', () => {
+    function gatherTask(phases: string[], jobs: BackgroundJob[]): BackgroundTask {
+        return { ...scanTask(null), goal: 'gather-info', implemented_phases: phases, jobs };
+    }
+
+    it('says nothing when every queued job is at a phase the server can run', () => {
+        const task = gatherTask(['blocks_summarize'], [job(1, 'main.ch1')]);
+        expect(describeStalledPhases(task)).toBe('');
+    });
+
+    it('names the phases the server cannot run yet, and says nothing is lost', () => {
+        const task = gatherTask([], [job(1, 'main.ch1')]);
+        expect(describeStalledPhases(task)).toContain('cannot run blocks_summarize yet');
+        expect(describeStalledPhases(task)).toContain('Nothing is lost');
+    });
+
+    it('ignores jobs that are finished or given up on', () => {
+        // Neither is waiting on anything, so neither is a reason to explain a stall.
+        const task = gatherTask([], [
+            job(1, 'main.ch1', { finished: '2026-12-26T08:00:00Z' }),
+            job(2, 'main.ch2', { reason: 'no_progress' }),
+        ]);
+        expect(describeStalledPhases(task)).toBe('');
+    });
+
+    it('says nothing about a scan, which has no phases of this kind', () => {
+        expect(describeStalledPhases(scanTask({ phase: 'scanning' }))).toBe('');
     });
 });
