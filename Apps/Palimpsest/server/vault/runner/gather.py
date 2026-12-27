@@ -11,10 +11,9 @@ runner that can do that phase. The alternative, offering it and failing, would
 burn three attempts and then advance the job past work nobody did, which reads in
 the pane as a finished section that is not finished.
 
-That set grows one entry at a time as §14's step 5 lands. Four of the six are
-in, in December 2026: `section_essentials`, `blocks_summarize`,
-`blocks_find_facets` and `section_cluster_findings`. The two section-level
-phases are still queued, and `_report_what_is_waiting` says so once per phase.
+That set grows one entry at a time as §14's step 5 lands. Five of the six are
+in, in December 2026; only `section_essentials_pyramid` is still queued, and
+`_report_what_is_waiting` says so once per phase.
 
 **A phase function has three answers, not two.** `finished` and `not_finished`
 were enough while a phase could only progress or raise. They are not enough for a
@@ -47,6 +46,7 @@ from vault.models import (
 from vault.tools import manifests, scheduling
 from vault.tools.generating import blocks as generating_blocks
 from vault.tools.generating import findings as generating_findings
+from vault.tools.generating import sectionfindings as generating_sectionfindings
 from vault.tools.generating import essentials as generating_essentials
 from vault.tools.pyramid import PyramidWalk
 
@@ -233,6 +233,65 @@ def phase_blocks_find_facets(section, job):
     return "not_finished"
 
 
+def phase_section_find_facets(section, job):
+    """
+    One facet of the whole section per slice: the findings a paragraph cannot
+    hold.
+
+    The facet cursor once more, and the slice is deliberately *two* calls -- the
+    prose analysis and the structured pass over it -- because the manifest flag
+    for this phase means "every enabled variant of this facet ran without
+    error", and splitting a facet's variants across slices would make that flag a
+    claim nobody checked. `generating/sectionfindings.py` says why the two passes
+    are two.
+
+    A facet the section owes nothing on -- not asked for, no section variant
+    enabled, already flagged -- is skipped here without a call, so a run over a
+    book whose facets are all block-level costs one slice per section and no
+    money.
+    """
+    status = job.gather_info_status or {}
+    remaining_facets = status.get("remaining_facets")
+
+    if remaining_facets is None:
+        remaining_facets = list(
+            job.of_task.gather_info.get("needs", {})
+            .get("for_sections", {})
+            .get("facets", [])
+            or []
+        )
+        status["remaining_facets"] = remaining_facets
+        job.gather_info_status = status
+        job.save(update_fields=["gather_info_status"])
+
+    if not remaining_facets:
+        return "finished"
+
+    force = scheduling.job_is_forced(job)
+    owed = generating_sectionfindings.section_facets_for(
+        section, remaining_facets[:1], force=force
+    )
+
+    for facet, application in owed:
+        _result, error = generating_sectionfindings.section_find_facets(
+            section, facet, application, force=force
+        )
+        if error:
+            logger.warning(
+                "gather-info (section_find_facets): section %s, facet %s: %s",
+                section.path_full,
+                facet.machine_name_plural,
+                error,
+            )
+
+    status = job.gather_info_status or {}
+    following = remaining_facets[1:]
+    status["remaining_facets"] = following
+    job.gather_info_status = status
+    job.save(update_fields=["gather_info_status"])
+    return "not_finished" if following else "finished"
+
+
 def phase_section_cluster_findings(section, job):
     """
     One facet of one section: its mentions become entities. One call per slice.
@@ -350,12 +409,13 @@ def phase_section_essentials(section, job):
 #: six names are the `JobGatherInfoStatus.phase` values, and the five still
 #: missing are:
 #:
-#:   section_find_facets, section_essentials_pyramid
+#:   section_essentials_pyramid
 PHASES = {
     "blocks_find_facets": phase_blocks_find_facets,
     "blocks_summarize": phase_blocks_summarize,
     "section_cluster_findings": phase_section_cluster_findings,
     "section_essentials": phase_section_essentials,
+    "section_find_facets": phase_section_find_facets,
 }
 
 #: Derived, so that there is one list and not two to keep in step.

@@ -511,10 +511,11 @@ class GatherSourceTests(TestCase):
                 "blocks_summarize",
                 "section_cluster_findings",
                 "section_essentials",
+                "section_find_facets",
             ],
         )
-        # Section-level facets: planned, and nothing walks that phase yet.
-        create_gather_info_task(self.root, needs(section_facets=["people"]))
+        # The pyramid: planned, and the one phase nothing walks yet.
+        create_gather_info_task(self.root, needs(section_essentials=["absorbed"]))
         self.assertTrue(BackgroundJob.objects.exists())
         self.assertIsNone(gather.GatherInfoSource().next_subject())
 
@@ -536,25 +537,25 @@ class GatherSourceTests(TestCase):
         Because the alternative was silence, and somebody hit it: a task, eight
         jobs, and a runner log with nothing in it but "advisory lock taken".
         """
-        create_gather_info_task(self.root, needs(section_facets=["people"]))
+        create_gather_info_task(self.root, needs(section_essentials=["absorbed"]))
         source = gather.GatherInfoSource()
 
         with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
             self.assertIsNone(source.next_subject())
 
         said = "\n".join(logged.output)
-        self.assertIn("queued at phase 'section_find_facets'", said)
+        self.assertIn("queued at phase 'section_essentials_pyramid'", said)
         self.assertIn("not built", said)
         self.assertIn(
             "Implemented phases: blocks_find_facets, blocks_summarize, "
-            "section_cluster_findings, section_essentials",
+            "section_cluster_findings, section_essentials, section_find_facets",
             said,
         )
 
     def test_it_says_so_once_and_not_once_a_tick(self):
         # A line every twenty seconds for as long as the task exists would be
         # worse than the silence it replaces.
-        create_gather_info_task(self.root, needs(section_facets=["people"]))
+        create_gather_info_task(self.root, needs(section_essentials=["absorbed"]))
         source = gather.GatherInfoSource()
 
         with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
@@ -1103,6 +1104,102 @@ class BlocksFindFacetsSliceTests(NoProviderCalls, TestCase):
         for _ in range(2):
             gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
 
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        before = subject.fingerprint()
+        subject.run()
+        after = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).fingerprint()
+
+        self.assertNotEqual(before, after)
+
+
+@WITH_KEY
+class SectionFindFacetsSliceTests(NoProviderCalls, TestCase):
+    """
+    The section-level facet phase: one facet per slice, and the slice is two
+    calls on purpose -- the manifest flag means every enabled variant of that
+    facet ran, so the variants cannot be split across slices.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.book = factories.make_book(sections=1, paragraphs_per_section=2)
+        self.section = self.book.sections.get(path_full="main.ch1")
+        self.people = factories.make_facet(
+            query_section_one={"en": "Who matters here?"},
+            schema_section_one={"name": {"type": "string"}},
+        )
+        self.places = factories.make_facet(
+            singular="place",
+            plural="places",
+            name="Place",
+            query_section_one={"en": "Where is this?"},
+            schema_section_one={"name": {"type": "string"}},
+        )
+        for facet in (self.people, self.places):
+            factories.make_facet_application(
+                facet, book=self.book, use_section_one=True, use_content_all=False
+            )
+        self.calls = []
+        patcher = mock.patch.object(answering, "answer_object", self._answer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _answer(self, prompt, instruction, properties, model=None, name="answer"):
+        self.calls.append(name)
+        if "analysis" in properties:
+            return {"analysis": "A prose reading of the chapter."}
+        return {"name": "Something"}
+
+    def a_job(self, facets=("people", "places")):
+        task, _ = create_gather_info_task(
+            self.section, needs(section_facets=list(facets))
+        )
+        return task.jobs.get(in_section=self.section)
+
+    def test_one_slice_does_one_facet_in_two_calls(self):
+        job = self.a_job()
+        outcome = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertEqual(self.calls, ["facet_prose", "person_one"])
+        job.refresh_from_db()
+        self.assertEqual(job.gather_info_status["remaining_facets"], ["places"])
+
+    def test_the_second_slice_takes_the_second_facet_and_ends_the_job(self):
+        job = self.a_job()
+        for _ in range(2):
+            if BackgroundJob.objects.filter(pk=job.pk).exists():
+                gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(
+            self.calls, ["facet_prose", "person_one", "facet_prose", "place_one"]
+        )
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+        self.assertEqual(
+            sorted(
+                FindingOccurrence.objects.values_list(
+                    "of_facet__machine_name_plural", flat=True
+                )
+            ),
+            ["people", "places"],
+        )
+
+    def test_a_facet_the_section_owes_nothing_on_costs_no_call(self):
+        """
+        Not asked for, no variant enabled, or already flagged: the slice still
+        turns the cursor, so the job finishes rather than idling on it.
+        """
+        factories.make_manifest(self.section, facets=["people", "places"])
+        job = self.a_job()
+        for _ in range(2):
+            if BackgroundJob.objects.filter(pk=job.pk).exists():
+                gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(self.calls, [])
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+
+    def test_the_fingerprint_moves_as_the_facet_cursor_does(self):
+        job = self.a_job()
         subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
         before = subject.fingerprint()
         subject.run()

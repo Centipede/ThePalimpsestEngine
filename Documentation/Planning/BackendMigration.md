@@ -1905,8 +1905,40 @@ having the runner to write them for.
    clusters that did resolve, and an unclustered mention keeps `of_context` NULL, which is what this
    phase's own query filters on.
 
-   Still queued: `section_find_facets` (~312 lines) and `section_essentials_pyramid` (~870, planner
-   half already migrated).
+   **Five of six: `section_find_facets`**, the findings a paragraph cannot hold. "What is this
+   section mainly about" has no answer in any one paragraph, and the facet machinery asks it in
+   three sizes — **one** central finding, **a few**, or **many** tag-like ones — with which of the
+   three being a property of the facet's *application* to the book, because the same facet is worth
+   one answer in a novel and twenty in a reference work.
+
+   Two passes, as the old server had them, and the division is the point: a prose analysis first,
+   where the model may reason at length, then a structured pass that turns that prose into rows
+   against the facet's stored schema. Asking for prose and structure in one call gets worse prose,
+   because a schema is an instruction to be brief.
+
+   **One facet per slice, and the slice is therefore two calls or four.** The manifest flag for this
+   phase means "every enabled variant of this facet ran without error", so splitting a facet's
+   variants across slices would make that flag a claim nobody checked. Zero findings from a variant
+   is a *completed* variant — a chapter may genuinely contain none — but a variant that failed
+   leaves the flag off, or a half-failed facet becomes indistinguishable from one that had nothing
+   to report and nothing ever retries it.
+
+   **The stored schemas had to be normalised, and this is the one thing here that is new rather than
+   carried.** The old path went through langchain's `with_structured_output`, which enforced
+   nothing; `answering.answer_object` goes through the provider's strict JSON-schema mode, which
+   requires every key of every object to be listed in `required` and `additionalProperties` to be
+   false at every level. The schemas in the database were written under the first rule and would be
+   refused under the second, so `strict_object` walks them — into nested objects and into the items
+   of arrays — and fills both in. A field the model cannot fill comes back empty, which is the same
+   bargain the essentials phase already makes. Verified against the real provider with a schema
+   holding an object inside a list item, which is precisely the shape that fails unnormalised.
+
+   **No facet application in the live library enables a section variant**, so this phase currently
+   finds nothing to do there and cannot be verified against real data without changing the owner's
+   configuration — which is the owner's decision, not a migration step. It was probed instead
+   against a section built for the purpose in the local database and rolled back.
+
+   Still queued: `section_essentials_pyramid` (~870 lines, planner half already migrated).
 
    **Queued was right and silent was not.** The first person to press the button on the finished
    runner got a task, eight jobs and a log holding one line: "advisory lock taken". Nothing was
