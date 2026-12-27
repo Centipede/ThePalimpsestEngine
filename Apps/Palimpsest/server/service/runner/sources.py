@@ -24,6 +24,11 @@ Under a loop that only sleeps when idle they would spin immediately, having
 already paid for a call -- the expensive failure mode, reached by a route the
 design did not name. Hence DEFERRED: work exists, nothing was consumed, do not
 treat this as progress and do not treat it as idle either.
+
+The gather-info side arrived at the same need from the other direction: its first
+phase asks a model too, and a refusal there is neither `finished` nor
+`not_finished`. So DEFERRED is the contract both tenants are written to rather
+than a concession to one of them.
 """
 
 import enum

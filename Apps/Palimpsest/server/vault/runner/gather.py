@@ -11,10 +11,19 @@ runner that can do that phase. The alternative, offering it and failing, would
 burn three attempts and then advance the job past work nobody did, which reads in
 the pane as a finished section that is not finished.
 
-That set grows one entry at a time as §14's step 5 lands. It is empty today, so
-this source offers nothing and a gather-info task sits in the pane with every job
-queued -- visibly waiting, which is the truth and is better than either a lie or a
-501 on the button that asked for it.
+That set grows one entry at a time as §14's step 5 lands. `section_essentials` is
+the first of the six, in December 2026; the other five are still queued, and
+`_report_what_is_waiting` says so once per phase.
+
+**A phase function has three answers, not two.** `finished` and `not_finished`
+were enough while a phase could only progress or raise. They are not enough for a
+phase that asks a language model: a refusal is neither. The old server returned
+`finished` for it and leaned on the unset manifest flag to make a later run redo
+the work -- which advances the job past a section nobody summarised, and that is
+precisely the reading this module refuses to produce. So `deferred` is the third
+answer: nothing was consumed, the job keeps its phase, and the loop sleeps
+instead of paying for the same refusal again on the next tick. It maps to
+`Outcome.DEFERRED`, which identity scanning already needed for the same reason.
 
 **The grip on a job is `started_at` without `stopped_at`.** That is what the pane
 reads as running, and releasing it is what stopping means. So a slice stamps
@@ -30,20 +39,60 @@ from django.utils import timezone
 from service.runner.sources import Outcome, SliceSource, Subject
 from vault.models import BackgroundJob, BackgroundTask
 from vault.tools import scheduling
+from vault.tools.generating import essentials as generating_essentials
 from vault.tools.pyramid import PyramidWalk
 
 logger = logging.getLogger(__name__)
 
+#: What a phase function answers when its model call could not be made. See the
+#: module docstring: the job keeps its phase and the loop sleeps.
+DEFERRED = "deferred"
+
+
+# ---------------------------------------------------------------------------
+# The phases
+# ---------------------------------------------------------------------------
+
+
+def phase_section_essentials(section, job):
+    """
+    One section's digest and outline, in one call.
+
+    One slice per section and no cursor: the call is indivisible, so there is
+    nothing a cursor could bookmark. The phase is therefore `finished` the
+    moment the call succeeds -- or `deferred`, which leaves the job exactly
+    where it was for a later tick to try again.
+    """
+    needs = (
+        job.of_task.gather_info.get("needs", {}).get("for_sections", {})
+        .get("essentials")
+        or None
+    )
+    _result, error = generating_essentials.section_gather_essentials(
+        section, needs=needs, force=scheduling.job_is_forced(job)
+    )
+    if error:
+        logger.warning(
+            "gather-info (section_essentials): section %s deferred: %s",
+            section.path_full,
+            error,
+        )
+        return DEFERRED
+    return "finished"
+
+
 #: The phases this runner can walk: phase name -> the function that walks one
-#: slice of it, `(section, job) -> "finished" | "not_finished"`.
+#: slice of it, `(section, job) -> "finished" | "not_finished" | "deferred"`.
 #:
-#: Empty. The generating half is §14 step 5 and is not built; each entry goes in
-#: when its counterpart in `vault/tools/generating/` does. The six names are the
-#: `JobGatherInfoStatus.phase` values:
+#: One entry per phase whose counterpart in `vault/tools/generating/` exists. The
+#: six names are the `JobGatherInfoStatus.phase` values, and the five still
+#: missing are:
 #:
 #:   blocks_summarize, blocks_find_facets, section_cluster_findings,
-#:   section_find_facets, section_essentials, section_essentials_pyramid
-PHASES = {}
+#:   section_find_facets, section_essentials_pyramid
+PHASES = {
+    "section_essentials": phase_section_essentials,
+}
 
 #: Derived, so that there is one list and not two to keep in step.
 IMPLEMENTED_PHASES = frozenset(PHASES)
@@ -65,13 +114,24 @@ class GatherInfoJob(Subject):
 
     def fingerprint(self):
         """
-        Phase, both cursors, the attempt total -- and the pyramid's next step.
+        Phase, both cursors, the attempt total, the pyramid's next step -- and
+        whether the job is done.
 
-        That last term is not decoration. A pyramid down step writes a digest and
+        The fourth term is not decoration. A pyramid down step writes a digest and
         changes nothing in the cursor, because the itinerary is recomputed from
         the live tree every tick by design; without a term the pyramid moves, the
         no-progress watchdog stops the phase on its third step every time, and
         the symptom looks like a stuck job rather than a wrong watchdog.
+
+        **The fifth came from the first phase that was actually walked.**
+        `section_essentials` keeps no cursor and is often the last phase in a
+        plan, so the slice that completes it advances nothing: the phase name
+        stays put and `advance_phase` finishes the job instead. Nothing would be
+        abandoned today -- a finished job is filtered out of the poll and never
+        offered a second slice, so no strike can follow the first -- but a
+        fingerprint that cannot see the most productive slice of a phase is the
+        same shape as the two mistakes §14 records, and the term costs nothing.
+        `matching` has the same term for the same reason, as its seventh.
         """
         status = self.job.gather_info_status or {}
         attempts = status.get("pyramid_attempts") or {}
@@ -81,6 +141,7 @@ class GatherInfoJob(Subject):
             len(status.get("remaining_blocks") or []),
             sum(attempts.values()),
             self._pyramid_step(),
+            self.job.finished_at is not None,
         )
 
     def _pyramid_step(self):
@@ -108,13 +169,18 @@ class GatherInfoJob(Subject):
 
     def run(self):
         """
-        One phase slice. WORKED unless there was nothing here to do.
+        One phase slice, and one of the loop's three outcomes.
 
         The phase function says `finished` when this section has no more of this
         phase owing, which is when the job advances; `not_finished` means the
-        slice did its batch and the next one continues. Either way work was
-        consumed, so the loop takes another slice at once -- a gather run is
-        something somebody is waiting on.
+        slice did its batch and the next one continues. Both consumed work, so
+        the loop takes another slice at once -- a gather run is something
+        somebody is waiting on.
+
+        `deferred` is the third answer and means the opposite: the call could not
+        be made, nothing was written, and the job stays exactly where it is. The
+        loop sleeps on it and records no no-progress strike, because nothing was
+        claimed. The grip is released either way.
         """
         status = self.job.gather_info_status or {}
         phase = status.get("phase")
@@ -153,6 +219,14 @@ class GatherInfoJob(Subject):
             # and declines to call it work.
             self.release()
             raise
+
+        if outcome == DEFERRED:
+            # Nothing was consumed and nothing was claimed, so the phase, the
+            # cursors and the manifest are all as they were. Advancing here is
+            # what the old server did, and it is how a section nobody summarised
+            # comes to read as finished.
+            self.release()
+            return Outcome.DEFERRED
 
         if outcome == "finished":
             following = scheduling.advance_phase(self.job)

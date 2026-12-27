@@ -24,12 +24,19 @@ from django.utils import timezone
 from service import answering
 from service.runner.sources import Outcome, choose
 from service.tests.provider import WITH_KEY, Asked, NoProviderCalls
-from vault.models import BackgroundJob, BackgroundTask, FindingCandidate
+from vault.models import (
+    BackgroundJob,
+    BackgroundTask,
+    EssentialDigest,
+    EssentialOutline,
+    FindingCandidate,
+    SectionInfoRecord,
+)
 from vault.runner import gather, matching
 from vault.tests import factories
-from vault.tools import scanning
+from vault.tools import manifests, scanning
 from vault.tools.generating import identity as generating
-from vault.tools.scheduling import create_gather_info_task
+from vault.tools.scheduling import create_gather_info_task, reset_job_to
 from vault.tests.test_scheduling import needs
 
 
@@ -488,17 +495,30 @@ class GatherSourceTests(TestCase):
         cls.book = factories.make_book(sections=2)
         cls.root = cls.book.sections.get(path_full="main")
 
-    def test_no_phase_is_implemented_yet_so_nothing_is_offered(self):
+    def test_only_a_phase_with_a_tool_behind_it_is_offered(self):
         """
-        The honest state of §14 step 5. A job whose phase this runner cannot walk
-        is left queued -- which is what it is -- rather than offered and failed,
-        which would burn three attempts and then advance the job past work nobody
-        did.
+        The honest state of §14 step 5, which is now one of six. A job whose
+        phase this runner cannot walk is left queued -- which is what it is --
+        rather than offered and failed, which would burn three attempts and then
+        advance the job past work nobody did.
         """
+        self.assertEqual(sorted(gather.PHASES), ["section_essentials"])
         create_gather_info_task(self.root, needs(content_essentials=["digest"]))
         self.assertTrue(BackgroundJob.objects.exists())
-        self.assertEqual(gather.PHASES, {})
         self.assertIsNone(gather.GatherInfoSource().next_subject())
+
+    def test_a_section_essentials_job_is_offered_for_real(self):
+        """
+        The first phase that needs no patching to be walked. Worth asserting
+        without a stub, because `IMPLEMENTED_PHASES` is derived from `PHASES`
+        and the two drifting apart is exactly what this filter cannot survive.
+        """
+        create_gather_info_task(self.root, needs(section_essentials=["digest"]))
+        subject = gather.GatherInfoSource().next_subject()
+        self.assertIsNotNone(subject)
+        self.assertEqual(
+            subject.job.gather_info_status["phase"], "section_essentials"
+        )
 
     def test_it_says_in_the_log_what_it_cannot_walk(self):
         """
@@ -514,7 +534,7 @@ class GatherSourceTests(TestCase):
         said = "\n".join(logged.output)
         self.assertIn("queued at phase 'blocks_summarize'", said)
         self.assertIn("not built", said)
-        self.assertIn("Implemented phases: none", said)
+        self.assertIn("Implemented phases: section_essentials", said)
 
     def test_it_says_so_once_and_not_once_a_tick(self):
         # A line every twenty seconds for as long as the task exists would be
@@ -594,6 +614,49 @@ class GatherSourceTests(TestCase):
         self.assertIsNotNone(job.started_at)
         self.assertIsNotNone(job.stopped_at)
 
+    def test_a_deferred_slice_keeps_the_phase_and_claims_nothing(self):
+        """
+        The third answer, and the reason it exists. The old server returned
+        `finished` for a refused call and leaned on the unset manifest flag to
+        make a later run redo it -- which advances the job past a section nobody
+        summarised, and reads in the pane as a finished chapter that is not.
+        """
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: gather.DEFERRED}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            self.assertEqual(subject.run(), Outcome.DEFERRED)
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertEqual(job.gather_info_status["phase"], "blocks_summarize")
+        self.assertIsNone(job.finished_at)
+        self.assertIsNone(job.stopped_reason)
+        # The grip is let go: nothing is running, and more work remains.
+        self.assertIsNotNone(job.started_at)
+        self.assertIsNotNone(job.stopped_at)
+
+    def test_a_deferred_slice_earns_no_strike_from_the_watchdog(self):
+        """
+        DEFERRED is not a no-progress tick. A provider outage would otherwise
+        abandon every job in the task after three idle periods.
+        """
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": lambda section, job: gather.DEFERRED}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            source = gather.GatherInfoSource()
+            for _ in range(5):
+                subject = source.next_subject()
+                self.assertEqual(subject.run(), Outcome.DEFERRED)
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertIsNone(job.stopped_reason)
+
     def test_a_job_with_no_section_is_finished_rather_than_picked_for_ever(self):
         task, _ = create_gather_info_task(
             self.root, needs(content_essentials=["digest"])
@@ -668,3 +731,144 @@ class GatherSourceTests(TestCase):
 
         self.assertFalse(BackgroundTask.objects.filter(pk=task.pk).exists())
         self.assertTrue(BackgroundTask.objects.filter(pk=scan.pk).exists())
+
+
+@WITH_KEY
+class SectionEssentialsSliceTests(NoProviderCalls, TestCase):
+    """
+    The first phase walked end to end, with only the model call stubbed.
+
+    Everything between the poll and the manifest is real here: the queryset that
+    offers the job, the grip, the generating tool, the records it writes and the
+    phase advance. It is the shape of the check that §14's step 5 asks for, and
+    the only thing it cannot cover is what a real model answers.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.book = factories.make_book(sections=2)
+        self.root = self.book.sections.get(path_full="main")
+
+    def answering_with(self, raises=None):
+        asked = Asked(
+            fields={
+                "caption": "A quiet harbour",
+                "theme": "Arrival and silence",
+                "prose_summary": "A stranger arrives.",
+                "brief_summary": "A stranger arrives.",
+                "llm_summary": "Arrival; silence.",
+                "paragraph_segments": [
+                    {
+                        "ranges": ["1-2"],
+                        "caption": "The arrival",
+                        "description": "The stranger reaches the harbour.",
+                        "keywords": ["arrival"],
+                    }
+                ],
+            }
+        )
+        if raises is not None:
+
+            def refuse(*args, **kwargs):
+                asked.calls += 1
+                raise raises
+
+            patcher = mock.patch.object(answering, "answer_object", refuse)
+        else:
+            patcher = mock.patch.object(
+                answering, "answer_object", asked.object_asked
+            )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return asked
+
+    def test_a_slice_writes_the_records_and_finishes_the_job(self):
+        asked = self.answering_with()
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["digest", "outline"])
+        )
+        job = task.jobs.get(in_section=self.book.sections.get(path_full="main.ch1"))
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        self.assertEqual(subject.run(), Outcome.WORKED)
+
+        self.assertEqual(asked.calls, 1)
+        section = self.book.sections.get(path_full="main.ch1")
+        self.assertTrue(
+            EssentialDigest.objects.filter(in_section=section, in_block=None).exists()
+        )
+        self.assertTrue(
+            EssentialOutline.objects.filter(in_section=section, in_block=None).exists()
+        )
+        self.assertIn(
+            "digest",
+            manifests.read_completed(SectionInfoRecord, section)["essentials"],
+        )
+        # One phase in the plan, so finishing it finishes the job.
+        job.refresh_from_db()
+        self.assertIsNotNone(job.finished_at)
+
+    def test_the_fingerprint_moves_on_the_slice_that_finishes_the_job(self):
+        """
+        The watchdog's only evidence, and the term this phase added to it.
+
+        `section_essentials` keeps no cursor, and it is the last phase of most
+        plans -- so the slice that does the work advances nothing a cursor-and-
+        phase tuple can see: the phase name stays put and the job is finished
+        instead. Nothing would be abandoned for it today, since a finished job
+        leaves the poll, but it is the pyramid trap's shape and the term is free.
+        """
+        self.answering_with()
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["digest"], section_facets=["people"])
+        )
+        job = task.jobs.get(in_section=self.book.sections.get(path_full="main.ch1"))
+        # Point it at the essentials phase: the plan puts facets first.
+        reset_job_to(BackgroundJob.objects.get(pk=job.pk), "section_essentials")
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        before = subject.fingerprint()
+        subject.run()
+        after = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).fingerprint()
+
+        self.assertNotEqual(before, after)
+
+    def test_a_refused_call_defers_and_leaves_the_job_where_it_was(self):
+        self.answering_with(raises=RuntimeError("the provider said no"))
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["digest"])
+        )
+        job = task.jobs.get(in_section=self.book.sections.get(path_full="main.ch1"))
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        with self.assertLogs("vault.runner.gather", level="WARNING"):
+            self.assertEqual(subject.run(), Outcome.DEFERRED)
+
+        job.refresh_from_db()
+        self.assertEqual(job.gather_info_status["phase"], "section_essentials")
+        self.assertIsNone(job.finished_at)
+        section = self.book.sections.get(path_full="main.ch1")
+        self.assertEqual(
+            manifests.read_completed(SectionInfoRecord, section)["essentials"], []
+        )
+        self.assertFalse(EssentialDigest.objects.filter(in_section=section).exists())
+
+    def test_a_section_already_done_costs_no_call_and_still_advances(self):
+        """
+        What makes a re-run cheap. The slice is honest work -- the job moves on --
+        but nothing was asked and nothing was paid for.
+        """
+        section = self.book.sections.get(path_full="main.ch1")
+        factories.make_manifest(section, essentials=["digest", "outline"])
+        asked = self.answering_with()
+        task, _ = create_gather_info_task(
+            self.root, needs(section_essentials=["digest", "outline"])
+        )
+        job = task.jobs.get(in_section=section)
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        self.assertEqual(subject.run(), Outcome.WORKED)
+
+        self.assertEqual(asked.calls, 0)
+        job.refresh_from_db()
+        self.assertIsNotNone(job.finished_at)

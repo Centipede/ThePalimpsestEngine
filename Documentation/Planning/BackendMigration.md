@@ -1390,14 +1390,16 @@ Planned December 2026. **Steps 1 to 4 and step 6 of the build order below were b
 month**, and this section has been amended where the design met the code rather than rewritten
 afterwards: the loop, its watchdogs and its container are in
 `Apps/Palimpsest/server/service/runner/`, the two slice sources that give it something to do are in
-`vault/runner/`, and identity scanning runs end to end. What is still missing is **step 5**, the six
-gather-info phases, which is the bulk of the generating code and is why a gather-info task today has
-every job honestly queued and nothing walking them.
+`vault/runner/`, and identity scanning runs end to end. **Step 5 began on 27 December 2026**:
+`section_essentials` is the first of the six gather-info phases and is walked by the runner, so a
+gather run that asks for section essentials is now done rather than queued. The other five are the
+bulk of the generating code and are still queued, which the source reports once per phase.
 
 Each heading below says, where it matters, what the design said and what building it changed. Two
 things changed enough to be worth reading before the surrounding prose: the progress fingerprint is
 **per goal** rather than one tuple (failure mode 4), and a slice has **three outcomes** rather than
-two, because the identity scan deliberately consumes nothing on some ticks (the same heading).
+two, because the identity scan deliberately consumes nothing on some ticks (the same heading) — and
+the first gather-info phase then needed the same third outcome, which is in step 5.
 
 ### First, a correction to §7
 
@@ -1632,7 +1634,14 @@ would abandon **every** scan on its third slice, and the symptom would again loo
 
 So the fingerprint is a method on the subject, and each goal supplies its own terms:
 
-  * *gather-info job*: phase, the two cursor lengths, the attempt total, and the pyramid's next step.
+  * *gather-info job*: phase, the two cursor lengths, the attempt total, the pyramid's next step,
+    and — added when the first phase was actually walked — whether the job is finished.
+    `section_essentials` keeps no cursor and is the last phase of most plans, so the slice that
+    does its work advances nothing the first five terms can see: the phase name stays put and
+    `advance_phase` finishes the job instead. Nothing is abandoned for it, because a finished job
+    is filtered out of the poll and never gets a second slice, so no strike can follow the first.
+    The term is there because a fingerprint blind to a phase's most productive slice is the shape
+    of both mistakes this heading records, and because it costs nothing.
   * *match-identity task*: `phase`, `frontier.radius`, `frontier.exhausted`, the sum of
     `len(remaining_context_ids)` across its unfinished jobs, and the count of candidates still at
     `TRIAGE`/`PENDING` — that last term is what a compare slice moves and nothing else does.
@@ -1684,7 +1693,10 @@ That is not a restriction to work around; it shapes the design:
 - Before writing an unknown key there, confirm the old worker's own pydantic model ignores extras
   rather than rejecting them — pydantic v2 ignores by default, but the old model may set
   `extra="forbid"`. It only matters if the old worker is ever booted against the shared database
-  again, which is reason enough to check once and write the answer here.
+  again. **Moot, December 2026**: the old worker is switched off for good once this runner does the
+  work, with no period in which both walk the same tables, so nothing of ours will ever be read by
+  its models. Left here as a closed question rather than deleted, because "did anyone check?" is
+  exactly the thing that gets asked twice.
 
 ### What the pane must be able to say — and the column that lets it
 
@@ -1759,13 +1771,43 @@ having the runner to write them for.
    creation) and `vault/tools/scanning.py` (the candidate queryset, the task, the frontier) — both
    model-free, like everything else in `vault/tools/`.
 5. **The phases, one at a time**, behind the loop. The manifests mean a partial pipeline is honest:
-   a section whose blocks are summarised but not clustered reports exactly that. **Not built**, and
-   the way it is not built is deliberate: `vault/runner/gather.py` carries a `PHASES` mapping of
-   phase name to the function that walks one slice of it, `next_subject()` offers only jobs whose
-   phase is a key of it, and the mapping is empty. So a gather-info task's jobs sit **queued**,
-   which is what they are. Offering a job and failing it would spend three attempts and then
-   advance it past work nobody did, which reads in the pane as a finished section that is not
-   finished. Each phase goes in by adding one function and one key.
+   a section whose blocks are summarised but not clustered reports exactly that.
+   `vault/runner/gather.py` carries a `PHASES` mapping of phase name to the function that walks one
+   slice of it, and `next_subject()` offers only jobs whose phase is a key of it. A job at a phase
+   that is not there sits **queued**, which is what it is. Offering it and failing it would spend
+   three attempts and then advance it past work nobody did, which reads in the pane as a finished
+   section that is not finished. Each phase goes in by adding one function and one key.
+
+   **One of six, 27 December 2026: `section_essentials`.** One call per section writing both the
+   digest and the outline, in `vault/tools/generating/essentials.py` beside the pure
+   `vault/tools/essentials.py` that already held the part which decides what is no longer true. Two
+   things had to come with it, and both are general rather than this phase's:
+
+   * **The manifest learned to set a flag.** `vault/tools/manifests.py` read and cleared, and said
+     in its own docstring that the write half would land beside the readers when something here
+     finally generated. `update_manifest` and its typed wrappers are that arrival. The behaviour
+     that matters is the one the old server already had: called with **no flag named** it records a
+     failure in the log and touches nothing, which is how a phase reports a bad call without
+     claiming the work.
+   * **A phase function answers three things, not two.** `finished` and `not_finished` were enough
+     while a slice could only progress or raise; they are not enough for a slice that asks a model,
+     because a refusal is neither. The old `phase_section_essentials` returned `finished` for it and
+     leaned on the unset flag to make a later run redo the work — which advances the job past a
+     section nobody summarised, the exact reading this step refuses to produce. So `deferred` maps
+     to `Outcome.DEFERRED`: the job keeps its phase, the loop sleeps, and the watchdog records no
+     strike. Identity scanning needed that outcome first, for the same reason and by a different
+     route; the gather side needing it too is what makes it the contract rather than an exception.
+
+   The phase keeps **no cursor**, deliberately: one call writes both records, so there is nothing a
+   bookmark could point at, and the slice is therefore either the whole phase or none of it. That is
+   also what put a sixth term in the fingerprint — see failure mode 4.
+
+   Still queued, in the order their old implementations suggest the work will go: `blocks_summarize`
+   (~163 lines), `section_cluster_findings` (~286), `section_find_facets` (~312), `blocks_find_facets`
+   (~619), `section_essentials_pyramid` (~870, planner half already migrated). The first of them
+   wants the two pure helpers §14 still lists as outstanding, `pending_block_path_ids` and a
+   `filter_pending` in `manifests.py`: a cursor over blocks is what `section_essentials` was the one
+   phase not to need.
 
    **Queued was right and silent was not.** The first person to press the button on the finished
    runner got a task, eight jobs and a log holding one line: "advisory lock taken". Nothing was
