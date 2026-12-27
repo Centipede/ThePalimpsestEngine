@@ -166,6 +166,49 @@ def is_done(record_class, target_obj, facet=None, essential=None, facet_context=
     )
 
 
+def filter_pending(record_class, target_objs, facet=None, essential=None, force=False):
+    """
+    The subset of `target_objs` whose named flag is not yet set, in the order
+    given. `force=True` filters nothing out: the caller wants it all again.
+
+    **One batch read, not one read per target.** This is what makes a re-run
+    cheap -- a section whose blocks are all summarised schedules no batch at all
+    -- and it is why `read_completed_batch` exists. Naming no flag returns
+    everything, which keeps `filter_pending(..., **asked_for)` honest when
+    nothing was asked for.
+    """
+    target_objs = list(target_objs)
+    if force or (facet is None and essential is None):
+        return target_objs
+
+    completed_by_id = read_completed_batch(record_class, target_objs)
+    return [
+        obj
+        for obj in target_objs
+        if not completed_has(
+            completed_by_id[obj.pk], facet=facet, essential=essential
+        )
+    ]
+
+
+def pending_block_path_ids(blocks, facet=None, essential=None, force=False):
+    """
+    The `path_id`s of the blocks still owed this piece of work: a phase's cursor.
+
+    A cursor of path_ids rather than of primary keys, because it is written into
+    a job's `gather_info_status` JSON and read back by a human looking at the
+    pane. `1.p` says where in the chapter the runner is; `48213` says nothing.
+
+    The generating tools filter again, with this same function, since they are
+    also called straight from the API. Filtering here as well is not belt and
+    braces: it is what keeps a done section from scheduling a batch at all.
+    """
+    pending = filter_pending(
+        ContentInfoRecord, blocks, facet=facet, essential=essential, force=force
+    )
+    return [block.path_id for block in pending]
+
+
 def section_completed(section):
     return read_completed(SectionInfoRecord, section)
 

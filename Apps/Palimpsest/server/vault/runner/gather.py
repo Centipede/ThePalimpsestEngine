@@ -11,8 +11,8 @@ runner that can do that phase. The alternative, offering it and failing, would
 burn three attempts and then advance the job past work nobody did, which reads in
 the pane as a finished section that is not finished.
 
-That set grows one entry at a time as §14's step 5 lands. `section_essentials` is
-the first of the six, in December 2026; the other five are still queued, and
+That set grows one entry at a time as §14's step 5 lands. `section_essentials`
+and `blocks_summarize` are in, in December 2026; the rest are still queued, and
 `_report_what_is_waiting` says so once per phase.
 
 **A phase function has three answers, not two.** `finished` and `not_finished`
@@ -38,7 +38,8 @@ from django.utils import timezone
 
 from service.runner.sources import Outcome, SliceSource, Subject
 from vault.models import BackgroundJob, BackgroundTask
-from vault.tools import scheduling
+from vault.tools import manifests, scheduling
+from vault.tools.generating import blocks as generating_blocks
 from vault.tools.generating import essentials as generating_essentials
 from vault.tools.pyramid import PyramidWalk
 
@@ -52,6 +53,75 @@ DEFERRED = "deferred"
 # ---------------------------------------------------------------------------
 # The phases
 # ---------------------------------------------------------------------------
+
+
+def phase_blocks_summarize(section, job):
+    """
+    One batch of a section's block digests, in reading order.
+
+    **This is the phase with a cursor**, and the cursor is why it is a phase at
+    all: a chapter of a hundred paragraphs is twenty calls, and a slice has to be
+    able to stop between them. `remaining_blocks` holds `path_id`s, seeded lazily
+    -- None means "not counted yet" and `[]` means "none left", which are
+    different answers and the pane says so.
+
+    **A failed batch is consumed like a successful one.** The generating tool
+    records the failure against every block it was about and sets no flag, so a
+    later run asks again; dropping the batch is what keeps one sick batch from
+    costing a call per idle period for ever. That is `not_finished`, not
+    `deferred`: work was consumed, and the slice after this one carries on.
+    """
+    blocks = list(section.contents_ordered())
+    if not blocks:
+        return "finished"
+
+    force = scheduling.job_is_forced(job)
+    status = job.gather_info_status or {}
+    remaining = status.get("remaining_blocks")
+    if remaining is None:
+        remaining = manifests.pending_block_path_ids(
+            blocks, essential="digest", force=force
+        )
+        status["remaining_blocks"] = remaining
+        job.gather_info_status = status
+        job.save(update_fields=["gather_info_status"])
+
+    if not remaining:
+        return "finished"
+
+    batch_ids = remaining[: generating_blocks.BATCH_SIZE]
+    by_path_id = {block.path_id: block for block in blocks}
+    batch = [by_path_id[path_id] for path_id in batch_ids if path_id in by_path_id]
+
+    rolling = generating_blocks.rolling_context_before(blocks, batch_ids[0])
+    if batch:
+        _dense, error = generating_blocks.blocks_summarize_batch(
+            section, batch, rolling_context=rolling, force=force
+        )
+        if error:
+            logger.warning(
+                "gather-info (blocks_summarize): section %s batch %s: %s",
+                section.path_full,
+                ", ".join(batch_ids),
+                error,
+            )
+    else:
+        # Every path_id in this batch has gone from the section -- curation
+        # deleted the blocks under the run. Dropping them from the cursor is the
+        # whole of the work here.
+        logger.info(
+            "gather-info (blocks_summarize): section %s no longer holds %s; "
+            "dropping them from the cursor.",
+            section.path_full,
+            ", ".join(batch_ids),
+        )
+
+    status = job.gather_info_status or {}
+    status["remaining_blocks"] = remaining[len(batch_ids):]
+    job.gather_info_status = status
+    job.save(update_fields=["gather_info_status"])
+
+    return "finished" if not status["remaining_blocks"] else "not_finished"
 
 
 def phase_section_essentials(section, job):
@@ -88,9 +158,10 @@ def phase_section_essentials(section, job):
 #: six names are the `JobGatherInfoStatus.phase` values, and the five still
 #: missing are:
 #:
-#:   blocks_summarize, blocks_find_facets, section_cluster_findings,
-#:   section_find_facets, section_essentials_pyramid
+#:   blocks_find_facets, section_cluster_findings, section_find_facets,
+#:   section_essentials_pyramid
 PHASES = {
+    "blocks_summarize": phase_blocks_summarize,
     "section_essentials": phase_section_essentials,
 }
 

@@ -503,8 +503,11 @@ class GatherSourceTests(TestCase):
         rather than offered and failed, which would burn three attempts and then
         advance the job past work nobody did.
         """
-        self.assertEqual(sorted(gather.PHASES), ["section_essentials"])
-        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        self.assertEqual(
+            sorted(gather.PHASES), ["blocks_summarize", "section_essentials"]
+        )
+        # Section-level facets: planned, and nothing walks that phase yet.
+        create_gather_info_task(self.root, needs(section_facets=["people"]))
         self.assertTrue(BackgroundJob.objects.exists())
         self.assertIsNone(gather.GatherInfoSource().next_subject())
 
@@ -526,21 +529,21 @@ class GatherSourceTests(TestCase):
         Because the alternative was silence, and somebody hit it: a task, eight
         jobs, and a runner log with nothing in it but "advisory lock taken".
         """
-        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        create_gather_info_task(self.root, needs(section_facets=["people"]))
         source = gather.GatherInfoSource()
 
         with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
             self.assertIsNone(source.next_subject())
 
         said = "\n".join(logged.output)
-        self.assertIn("queued at phase 'blocks_summarize'", said)
+        self.assertIn("queued at phase 'section_find_facets'", said)
         self.assertIn("not built", said)
-        self.assertIn("Implemented phases: section_essentials", said)
+        self.assertIn("Implemented phases: blocks_summarize, section_essentials", said)
 
     def test_it_says_so_once_and_not_once_a_tick(self):
         # A line every twenty seconds for as long as the task exists would be
         # worse than the silence it replaces.
-        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+        create_gather_info_task(self.root, needs(section_facets=["people"]))
         source = gather.GatherInfoSource()
 
         with self.assertLogs("vault.runner.gather", level="WARNING") as logged:
@@ -806,6 +809,153 @@ class GatherSourceTests(TestCase):
 
         self.assertFalse(BackgroundTask.objects.filter(pk=task.pk).exists())
         self.assertTrue(BackgroundTask.objects.filter(pk=scan.pk).exists())
+
+
+@WITH_KEY
+class BlocksSummarizeSliceTests(NoProviderCalls, TestCase):
+    """
+    The first phase with a cursor, walked end to end with only the call stubbed.
+
+    A chapter of a hundred paragraphs is twenty calls, so what matters here is
+    not the writing -- `test_generating_blocks` covers that -- but that the
+    cursor moves by exactly one batch a slice, survives a restart, and ends.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.book = factories.make_book(sections=1, paragraphs_per_section=7)
+        self.section = self.book.sections.get(path_full="main.ch1")
+        self.asked = Asked(fields={"results": []})
+        patcher = mock.patch.object(answering, "answer_object", self._answer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _answer(self, prompt, instruction, properties, model=None, name="answer"):
+        """Answer for whichever block ids the prompt actually asked about."""
+        self.asked.calls += 1
+        self.asked.prompt = prompt
+        ids = [
+            line.split("Block ID: ", 1)[1].strip()
+            for line in prompt.splitlines()
+            if line.startswith("Block ID: ")
+        ]
+        return {
+            "results": [
+                {
+                    "block_id": path_id,
+                    "caption": f"caption {path_id}",
+                    "summary": f"summary {path_id}",
+                    "llm_summary": f"dense {path_id}",
+                }
+                for path_id in ids
+            ]
+        }
+
+    def a_job(self):
+        task, _ = create_gather_info_task(
+            self.section, needs(content_essentials=["digest"])
+        )
+        return task.jobs.get(in_section=self.section)
+
+    def test_one_slice_does_one_batch_and_leaves_the_rest_on_the_cursor(self):
+        job = self.a_job()
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        self.assertEqual(subject.run(), Outcome.WORKED)
+
+        job.refresh_from_db()
+        self.assertEqual(self.asked.calls, 1)
+        self.assertEqual(len(job.gather_info_status["remaining_blocks"]), 2)
+        self.assertEqual(
+            EssentialDigest.objects.filter(in_block__in_section=self.section).count(), 5
+        )
+        self.assertEqual(job.gather_info_status["phase"], "blocks_summarize")
+        self.assertIsNone(job.finished_at)
+
+    def test_the_second_slice_finishes_the_section(self):
+        job = self.a_job()
+        for _ in range(2):
+            gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(self.asked.calls, 2)
+        # Finishing the only job finishes the task, which is then deleted: the
+        # durable record of the run is the manifest, not the job.
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+        self.assertEqual(
+            EssentialDigest.objects.filter(in_block__in_section=self.section).count(), 7
+        )
+
+    def test_the_cursor_is_what_a_restart_resumes_on(self):
+        """
+        The point of the cursor. A second slice must not redo the first batch,
+        and the manifest is the backstop if it ever does.
+        """
+        job = self.a_job()
+        gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+        first_batch = [
+            block.path_id for block in self.section.contents_ordered()[:5]
+        ]
+
+        gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        # The second call asked only about what was left.
+        for path_id in first_batch:
+            self.assertNotIn(f"Block ID: {path_id}", self.asked.prompt)
+
+    def test_a_section_already_summarized_finishes_without_a_call(self):
+        for block in self.section.contents_ordered():
+            factories.make_content_manifest(block, essentials=["digest"])
+        job = self.a_job()
+
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        self.assertEqual(subject.run(), Outcome.WORKED)
+
+        self.assertEqual(self.asked.calls, 0)
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+
+    def test_the_fingerprint_moves_with_the_cursor(self):
+        job = self.a_job()
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        before = subject.fingerprint()
+        subject.run()
+        after = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).fingerprint()
+        self.assertNotEqual(before, after)
+
+    def test_a_failing_batch_is_consumed_rather_than_retried_for_ever(self):
+        """
+        One sick batch costs one call per run, not one per idle period. The
+        blocks keep no flag, so a later run asks about them again -- failure
+        mode 3, applied to a batch instead of a step.
+        """
+        job = self.a_job()
+        with mock.patch.object(
+            answering, "answer_object", side_effect=RuntimeError("provider said no")
+        ):
+            subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+            with self.assertLogs("vault.runner.gather", level="WARNING"):
+                self.assertEqual(subject.run(), Outcome.WORKED)
+
+        job.refresh_from_db()
+        self.assertEqual(len(job.gather_info_status["remaining_blocks"]), 2)
+        self.assertEqual(
+            EssentialDigest.objects.filter(in_block__in_section=self.section).count(), 0
+        )
+
+    def test_blocks_deleted_under_the_run_are_dropped_from_the_cursor(self):
+        job = self.a_job()
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        subject.run()  # seeds and does the first batch
+        # Curation deletes exactly what the cursor still names.
+        job.refresh_from_db()
+        remaining = job.gather_info_status["remaining_blocks"]
+        self.section.contents.filter(path_id__in=remaining).delete()
+
+        with self.assertLogs("vault.runner.gather", level="INFO"):
+            outcome = gather.GatherInfoJob(
+                BackgroundJob.objects.get(pk=job.pk)
+            ).run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
 
 
 @WITH_KEY

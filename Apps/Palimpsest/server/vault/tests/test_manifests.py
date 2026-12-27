@@ -245,3 +245,62 @@ class SettingTests(TestCase):
         record.save()
         manifests.update_section_manifest(self.section, facet="people")
         self.assertEqual(self.completed()["facets"], ["people"])
+
+
+class PendingTests(TestCase):
+    """
+    The cursor's seed: which targets still owe a piece of work.
+
+    One batch read for any number of targets, because a phase asks this of every
+    block in a chapter before it schedules anything -- and a section whose blocks
+    are all done must schedule nothing at all.
+    """
+
+    def setUp(self):
+        self.book = factories.make_book(sections=1, paragraphs_per_section=4)
+        self.section = self.book.sections.get(path_full="main.ch1")
+        self.blocks = list(self.section.contents_ordered())
+
+    def test_nothing_done_means_everything_is_pending(self):
+        self.assertEqual(
+            manifests.pending_block_path_ids(self.blocks, essential="digest"),
+            [block.path_id for block in self.blocks],
+        )
+
+    def test_a_done_block_drops_out_and_the_order_is_kept(self):
+        factories.make_content_manifest(self.blocks[1], essentials=["digest"])
+        self.assertEqual(
+            manifests.pending_block_path_ids(self.blocks, essential="digest"),
+            [self.blocks[0].path_id, self.blocks[2].path_id, self.blocks[3].path_id],
+        )
+
+    def test_force_keeps_everything(self):
+        for block in self.blocks:
+            factories.make_content_manifest(block, essentials=["digest"])
+        self.assertEqual(
+            len(manifests.pending_block_path_ids(
+                self.blocks, essential="digest", force=True
+            )),
+            4,
+        )
+
+    def test_pending_is_per_facet(self):
+        """A block done for people may still be owed for places."""
+        factories.make_content_manifest(self.blocks[0], facets=["people"])
+        self.assertNotIn(
+            self.blocks[0].path_id,
+            manifests.pending_block_path_ids(self.blocks, facet="people"),
+        )
+        self.assertIn(
+            self.blocks[0].path_id,
+            manifests.pending_block_path_ids(self.blocks, facet="places"),
+        )
+
+    def test_naming_no_flag_filters_nothing(self):
+        for block in self.blocks:
+            factories.make_content_manifest(block, essentials=["digest"])
+        self.assertEqual(len(manifests.filter_pending(ContentInfoRecord, self.blocks)), 4)
+
+    def test_the_whole_cursor_costs_one_query(self):
+        with self.assertNumQueries(1):
+            manifests.pending_block_path_ids(self.blocks, essential="digest")
