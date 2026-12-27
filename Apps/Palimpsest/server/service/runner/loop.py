@@ -66,8 +66,22 @@ class NoProgress(Exception):
     """Internal: three claimed-but-unmoved slices on one subject."""
 
 
-class SliceTimeout(Exception):
-    """The slice deadline fired. Raised in the slice, caught by the loop."""
+class SliceTimeout(BaseException):
+    """
+    The slice deadline fired. Raised in the slice, caught by the loop.
+
+    **Not an `Exception`, and that is the whole point.** It is a control-flow
+    signal like `KeyboardInterrupt`, not something that went wrong with the
+    work: every tool that asks a model wraps the call in `except Exception` to
+    turn a provider failure into a message the slice can retry, which is the
+    contract `vault/tools/generating/` is written to. An alarm that derives from
+    `Exception` is therefore caught by exactly the code it exists to interrupt --
+    the first live test of the deadline came back as a deferral, with the loop's
+    own `except SliceTimeout` never reached and a slice that always times out
+    quietly repeating for ever, one truncated call per idle period. Deriving from
+    `BaseException` fixes every present and future tool at once, rather than
+    asking each one to know about the runner.
+    """
 
 
 class Runner:

@@ -22,6 +22,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from service import answering
+from service.runner.loop import SliceTimeout
 from service.runner.sources import Outcome, choose
 from service.tests.provider import WITH_KEY, Asked, NoProviderCalls
 from vault.models import (
@@ -656,6 +657,32 @@ class GatherSourceTests(TestCase):
 
         job = BackgroundJob.objects.get(pk=subject.job.pk)
         self.assertIsNone(job.stopped_reason)
+
+    def test_a_timed_out_slice_lets_go_of_the_grip(self):
+        """
+        The slice deadline does not derive from `Exception`, so a narrow catch
+        around the phase call would let the alarm leave this job holding its
+        grip -- which is the one state the pane cannot tell from work in
+        progress.
+        """
+        create_gather_info_task(self.root, needs(content_essentials=["digest"]))
+
+        def hang(section, job):
+            raise SliceTimeout("slice exceeded its budget")
+
+        with mock.patch.dict(
+            gather.PHASES, {"blocks_summarize": hang}
+        ), mock.patch.object(
+            gather, "IMPLEMENTED_PHASES", frozenset({"blocks_summarize"})
+        ):
+            subject = gather.GatherInfoSource().next_subject()
+            with self.assertRaises(SliceTimeout):
+                subject.run()
+
+        job = BackgroundJob.objects.get(pk=subject.job.pk)
+        self.assertIsNotNone(job.started_at)
+        self.assertIsNotNone(job.stopped_at)
+        self.assertEqual(job.gather_info_status["phase"], "blocks_summarize")
 
     def test_a_job_deleted_under_its_slice_is_not_resurrected(self):
         """

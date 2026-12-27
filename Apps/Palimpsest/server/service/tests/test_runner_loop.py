@@ -16,11 +16,13 @@ that do not need a container:
   * a pyramid-shaped subject, whose cursor does not move but whose next step
     does: NOT given up on -- the trap the fingerprint exists to avoid
   * a deferred slice: treated as neither progress nor idle work
+  * a slice that hangs past its budget: the alarm fires and the loop carries on
   * idle: one heartbeat per tick, nothing else
 """
 
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 
 from django.db import connections
@@ -32,6 +34,7 @@ from service.runner.loop import (
     EXIT_LOCK_LOST,
     EXIT_STOPPED,
     Runner,
+    SliceTimeout,
 )
 from service.runner.sources import Outcome, SliceSource, Subject
 from service.tests.test_runner_parts import a_config
@@ -80,6 +83,19 @@ class _PyramidShaped(_Recorder):
 
     def fingerprint(self):
         return (self.key, "cursor-unchanged", f"down:section.{self.slices}")
+
+
+class _Sleeper(_Recorder):
+    """A subject that hangs: what the slice deadline is for."""
+
+    def __init__(self, seconds=10, **kwargs):
+        super().__init__(**kwargs)
+        self.seconds = seconds
+
+    def run(self):
+        self.slices += 1
+        time.sleep(self.seconds)
+        return Outcome.WORKED
 
 
 class _OneSubject(SliceSource):
@@ -246,6 +262,60 @@ class TickTests(RunnerTestCase):
             self.assertFalse(runner.tick())
         self.assertIsNone(subject.given_up)
         self.assertEqual(subject.slices, 5)
+
+
+class SliceDeadlineTests(RunnerTestCase):
+    """
+    The alarm, which is the answer to a slice that hangs rather than fails.
+
+    `signal.alarm` is real here -- a one-second budget against a subject that
+    sleeps for ten. The loop is the main thread, which is the only place SIGALRM
+    can be handled at all, and PEP 475 is why the raise reaches a blocked read.
+    """
+
+    def test_the_alarm_fires_and_the_loop_carries_on(self):
+        subject = _Sleeper(seconds=10)
+        runner = self.a_runner(subject, slice_budget_seconds=1)
+        with self.assertLogs("service.runner.loop", level="ERROR") as logged:
+            self.assertFalse(runner.tick())
+        self.assertIn("slice exceeded", "\n".join(logged.output))
+        # Not work and not a strike: nothing was claimed, so there is nothing to
+        # have made no progress on.
+        self.assertIsNone(subject.given_up)
+        # And the next tick runs: the loop is not left with a pending alarm.
+        with self.assertLogs("service.runner.loop", level="ERROR"):
+            runner.tick()
+        self.assertEqual(subject.slices, 2)
+
+    def test_the_deadline_is_not_an_exception_a_tool_can_swallow(self):
+        """
+        Found by the first live run of the deadline, which came back as a
+        deferral. Every generating tool turns a provider failure into a message
+        with `except Exception`, by contract -- so an alarm deriving from
+        `Exception` is caught by exactly the code it exists to interrupt, and a
+        slice that always times out repeats for ever, one truncated call per
+        idle period. It belongs beside KeyboardInterrupt.
+        """
+        self.assertFalse(issubclass(SliceTimeout, Exception))
+        self.assertTrue(issubclass(SliceTimeout, BaseException))
+
+        def like_a_tool_does():
+            try:
+                raise SliceTimeout("the alarm")
+            except Exception:  # noqa: BLE001 - the shape every tool is written in
+                return "swallowed"
+
+        with self.assertRaises(SliceTimeout):
+            like_a_tool_does()
+
+    def test_a_slice_inside_the_budget_cancels_its_alarm(self):
+        # Otherwise the alarm from a short slice would fire during a later one.
+        subject = _Recorder()
+        runner = self.a_runner(subject, slice_budget_seconds=1)
+        self.assertTrue(runner.tick())
+        time.sleep(1.2)
+        self.assertTrue(runner.tick())
+        self.assertEqual(subject.slices, 2)
 
 
 class NoProgressTests(RunnerTestCase):

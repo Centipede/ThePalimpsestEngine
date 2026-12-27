@@ -214,11 +214,16 @@ class GatherInfoJob(Subject):
 
         try:
             outcome = walker(section, self.job)
-        except Exception:
+        except BaseException:
             # The grip has to be let go even when the slice failed, or the pane
             # shows this job as running for ever. The attempt itself is the phase
             # function's own accounting (MAX_STEP_ATTEMPTS), and the loop logs
             # and declines to call it work.
+            #
+            # BaseException, not Exception: the slice deadline is a control-flow
+            # signal and deliberately does not derive from Exception, so a narrow
+            # catch here would let an alarm leave this job holding its grip --
+            # which is the one state the pane cannot tell from work in progress.
             self.release()
             raise
 

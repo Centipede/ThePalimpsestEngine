@@ -22,6 +22,7 @@ from unittest import mock
 from django.test import TestCase
 
 from service import answering
+from service.runner.loop import SliceTimeout
 from service.tests.provider import WITH_KEY, Asked, NoProviderCalls
 from vault.models import EssentialDigest, EssentialOutline, SectionInfoRecord
 from vault.tests import factories
@@ -317,6 +318,20 @@ class FailureTests(EssentialsGeneratingTestCase):
         self.assertIsNone(result)
         self.assertIn("could not be read", error)
         self.assertEqual(self.completed()["essentials"], [])
+
+    def test_the_slice_deadline_is_not_turned_into_a_message(self):
+        """
+        The alarm is the runner's, not the provider's. Reporting it as a
+        retryable message is how a slice that always times out comes to repeat
+        for ever, one truncated call per idle period -- which is what the first
+        live run of the deadline did before `SliceTimeout` was moved off
+        `Exception`. This test is the regression, and it must keep passing
+        without this module naming the runner.
+        """
+        self.answering_with(raises=SliceTimeout("slice exceeded its budget"))
+
+        with self.assertRaises(SliceTimeout):
+            generating.section_gather_essentials(self.section)
 
     def test_no_key_at_all_propagates(self):
         """

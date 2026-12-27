@@ -2017,6 +2017,11 @@ against the local `own` database.
 - [x] A scan queued over a book does not hide the gather-info run working in a section of it.
 - [x] A scan row written before `retry_not_before` existed is still offered, and so is one whose
       payload has no `phase` at all.
+- [x] A job the process keeps dying on is abandoned rather than resumed for ever. *Seen live, not
+      only in a test: five runner starts over one `section_essentials` job took its resume count
+      past `PALIMPSEST_RUNNER_MAX_RESUMES`, and the job was stopped with `resume_limit` while the
+      runner carried on with the rest of the task. Failure mode 5, in the wild, for the cost of
+      nothing — the job is abandoned before the call, not after it.*
 - [x] A triage batch that rejects every context moves the fingerprint. *(The live scan's bug.)*
 - [x] A gather-info job at an unbuilt phase is reported, once per phase, in the log and in the
       pane — and left queued, unstarted and unretried.
@@ -2024,11 +2029,32 @@ against the local `own` database.
       exhausted, dormant with its note — and every rejection correct on inspection.
 - [x] The pane shows a scan by the name of who it is looking for, a parked one with the runner's
       words, and a gather-info run exactly as before. *(`SectionAdminInfoPanel.dom.test.ts`.)*
-- [ ] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and
-      no record is written twice. *Needs a real gather slice; step 5.*
-- [ ] A slice stubbed to sleep past `SLICE_BUDGET_SECONDS`: the alarm fires, the attempt is counted,
-      the loop continues. *The alarm is armed per slice and cancelled on return; the stub for it
-      waits on step 5, since "the attempt is counted" is the subject's own accounting.*
+- [x] `docker compose kill runner` mid-slice, then restart: the job resumes on the same cursor, and
+      no record is written twice. *Done against the shared database on 27 December 2026, on a real
+      `section_essentials` slice. The kill leaves the job holding its grip — started, not stopped,
+      which the pane reads as running — with no digest, no outline and no manifest flag, because
+      none of them is written until the call returns. The restart redoes the one call and the
+      records land once: `update_or_create` is what makes "resume" and "redo" the same thing for a
+      phase that has no cursor to resume on.*
+- [x] A slice that sleeps past `SLICE_BUDGET_SECONDS`: the alarm fires and the loop carries on.
+      *Both: `SliceDeadlineTests` against a real one-second budget, and a one-off runner container
+      with `PALIMPSEST_RUNNER_SLICE_BUDGET_SECONDS=3` against a call that takes ten. The original
+      wording said "the attempt is counted"; for `section_essentials` there is nothing to count it
+      against — `MAX_STEP_ATTEMPTS` is the pyramid's per-step counter — so what is asserted instead
+      is that the job keeps its phase, lets go of its grip, claims no flag, and is tried again on
+      the next tick.*
+
+      **And the first live firing of the alarm found what the tests could not.** It came back as a
+      *deferral*: `SliceTimeout` derived from `Exception`, and every generating tool wraps its model
+      call in `except Exception` to turn a provider failure into a retryable message — by contract,
+      which is what makes `DEFERRED` work at all. So the alarm was caught by exactly the code it
+      exists to interrupt, the loop's own `except SliceTimeout` was never reached, and a slice that
+      always times out would have repeated for ever, one truncated call per idle period, with
+      nothing but an INFO line per tick to show for it. It now derives from **`BaseException`**,
+      beside `KeyboardInterrupt`, which is what it is: a control-flow signal, not a failure of the
+      work. That fixes every present and future tool at once instead of asking each to know about
+      the runner — and it is why `gather.run()` releases the grip under `except BaseException`,
+      since a narrow catch there would leave the job reading as running for ever.
 - [ ] The connection dropped under the runner (restart the database in `own` mode): the loop exits
       rather than continuing unlocked. *The tick-by-tick re-assertion is built and unit-tested; the
       pull-the-plug run is not done.*
