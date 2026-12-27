@@ -31,6 +31,7 @@ from vault.models import (
     EssentialDigest,
     EssentialOutline,
     FindingCandidate,
+    FindingOccurrence,
     SectionInfoRecord,
 )
 from vault.runner import gather, matching
@@ -505,7 +506,12 @@ class GatherSourceTests(TestCase):
         """
         self.assertEqual(
             sorted(gather.PHASES),
-            ["blocks_find_facets", "blocks_summarize", "section_essentials"],
+            [
+                "blocks_find_facets",
+                "blocks_summarize",
+                "section_cluster_findings",
+                "section_essentials",
+            ],
         )
         # Section-level facets: planned, and nothing walks that phase yet.
         create_gather_info_task(self.root, needs(section_facets=["people"]))
@@ -541,7 +547,7 @@ class GatherSourceTests(TestCase):
         self.assertIn("not built", said)
         self.assertIn(
             "Implemented phases: blocks_find_facets, blocks_summarize, "
-            "section_essentials",
+            "section_cluster_findings, section_essentials",
             said,
         )
 
@@ -1097,6 +1103,108 @@ class BlocksFindFacetsSliceTests(NoProviderCalls, TestCase):
         for _ in range(2):
             gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
 
+        subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
+        before = subject.fingerprint()
+        subject.run()
+        after = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).fingerprint()
+
+        self.assertNotEqual(before, after)
+
+
+@WITH_KEY
+class ClusterFindingsSliceTests(NoProviderCalls, TestCase):
+    """
+    The clustering phase: one facet per slice, and no inner cursor -- every
+    unclustered mention of the facet goes in one call, because deciding that two
+    mentions are the same entity is the judgement that needs to see them
+    together.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.people = factories.make_facet()
+        self.places = factories.make_facet(
+            singular="place", plural="places", name="Place"
+        )
+        self.book = factories.make_book(sections=1, paragraphs_per_section=2)
+        self.section = self.book.sections.get(path_full="main.ch1")
+        self.block = self.section.contents_ordered()[0]
+        for facet in (self.people, self.places):
+            factories.make_content_manifest(self.block, facets=[])
+            FindingOccurrence.objects.create(
+                of_facet=facet,
+                scope=FindingOccurrence.Scope.CONTENT,
+                in_book=self.book,
+                in_section=self.section,
+                in_block=self.block,
+                in_block_pi=self.block.path_id,
+                name=f"A {facet.machine_name_singular}",
+                description="Mentioned once.",
+                quote="a quote",
+            )
+        self.calls = []
+        patcher = mock.patch.object(answering, "answer_object", self._answer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _answer(self, prompt, instruction, properties, model=None, name="answer"):
+        facet = "people" if "mentions of people" in instruction else "places"
+        self.calls.append(facet)
+        return {"clusters": [{"name": "One entity", "mention_ids": ["M1"]}]}
+
+    def a_job(self):
+        task, _ = create_gather_info_task(
+            self.section, needs(context_facets=["people", "places"])
+        )
+        return task.jobs.get(in_section=self.section)
+
+    def test_the_phase_is_planned_from_contexts_alone(self):
+        job = self.a_job()
+        self.assertEqual(
+            job.of_task.gather_info["estimated_phases"], ["section_cluster_findings"]
+        )
+        self.assertEqual(
+            job.gather_info_status["phase"], "section_cluster_findings"
+        )
+
+    def test_one_slice_clusters_one_facet(self):
+        job = self.a_job()
+        outcome = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(outcome, Outcome.WORKED)
+        self.assertEqual(self.calls, ["people"])
+        job.refresh_from_db()
+        self.assertEqual(job.gather_info_status["remaining_facets"], ["places"])
+        self.assertEqual(
+            FindingOccurrence.objects.filter(of_context__isnull=False).count(), 1
+        )
+
+    def test_the_second_slice_takes_the_second_facet_and_ends_the_job(self):
+        job = self.a_job()
+        for _ in range(2):
+            if BackgroundJob.objects.filter(pk=job.pk).exists():
+                gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(self.calls, ["people", "places"])
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+        self.assertEqual(
+            FindingOccurrence.objects.filter(of_context__isnull=True).count(), 0
+        )
+
+    def test_a_facet_that_has_been_deleted_is_dropped(self):
+        job = self.a_job()
+        self.places.delete()
+
+        with self.assertLogs("vault.runner.gather", level="WARNING"):
+            for _ in range(2):
+                if BackgroundJob.objects.filter(pk=job.pk).exists():
+                    gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk)).run()
+
+        self.assertEqual(self.calls, ["people"])
+        self.assertFalse(BackgroundJob.objects.filter(pk=job.pk).exists())
+
+    def test_the_fingerprint_moves_as_the_facet_cursor_does(self):
+        job = self.a_job()
         subject = gather.GatherInfoJob(BackgroundJob.objects.get(pk=job.pk))
         before = subject.fingerprint()
         subject.run()

@@ -11,10 +11,10 @@ runner that can do that phase. The alternative, offering it and failing, would
 burn three attempts and then advance the job past work nobody did, which reads in
 the pane as a finished section that is not finished.
 
-That set grows one entry at a time as §14's step 5 lands. Three of the six are
-in, in December 2026: `section_essentials`, `blocks_summarize` and
-`blocks_find_facets`. The rest are still queued, and `_report_what_is_waiting`
-says so once per phase.
+That set grows one entry at a time as §14's step 5 lands. Four of the six are
+in, in December 2026: `section_essentials`, `blocks_summarize`,
+`blocks_find_facets` and `section_cluster_findings`. The two section-level
+phases are still queued, and `_report_what_is_waiting` says so once per phase.
 
 **A phase function has three answers, not two.** `finished` and `not_finished`
 were enough while a phase could only progress or raise. They are not enough for a
@@ -233,6 +233,69 @@ def phase_blocks_find_facets(section, job):
     return "not_finished"
 
 
+def phase_section_cluster_findings(section, job):
+    """
+    One facet of one section: its mentions become entities. One call per slice.
+
+    The facet cursor again, but with no inner one: clustering reads every
+    unclustered mention of the facet in the section at once, because deciding
+    that two mentions are the same entity is exactly the judgement that needs to
+    see them together. A section with hundreds of mentions is one large call
+    rather than several small wrong ones.
+
+    The facets are the union of what was asked for at block level and what was
+    asked for as clustering on its own -- `plan_gather_info_phases` treats block
+    findings as implying clustering, because unclustered occurrences are of no
+    use to anyone, and this reads the same two lists back.
+    """
+    status = job.gather_info_status or {}
+    remaining_facets = status.get("remaining_facets")
+
+    if remaining_facets is None:
+        needs = job.of_task.gather_info.get("needs", {})
+        asked = list(needs.get("for_content", {}).get("facets", []) or [])
+        for name in needs.get("for_contexts", {}).get("facets", []) or []:
+            if name not in asked:
+                asked.append(name)
+        remaining_facets = asked
+        status["remaining_facets"] = remaining_facets
+        job.gather_info_status = status
+        job.save(update_fields=["gather_info_status"])
+
+    if not remaining_facets:
+        return "finished"
+
+    facet = FacetQuery.objects.filter(
+        machine_name_plural=remaining_facets[0]
+    ).first()
+
+    if facet is None:
+        logger.warning(
+            "gather-info (section_cluster_findings): facet %r is gone; dropping "
+            "it from the run over %s.",
+            remaining_facets[0],
+            section.path_full,
+        )
+    else:
+        _result, error = generating_findings.section_cluster_findings(
+            section, facet, force=scheduling.job_is_forced(job)
+        )
+        if error:
+            logger.warning(
+                "gather-info (section_cluster_findings): section %s, facet %s: %s",
+                section.path_full,
+                facet.machine_name_plural,
+                error,
+            )
+
+    status = job.gather_info_status or {}
+    following = remaining_facets[1:]
+    status["remaining_facets"] = following
+    job.gather_info_status = status
+    job.save(update_fields=["gather_info_status"])
+    return "not_finished" if following else "finished"
+
+
 def _next_facet(job, blocks, remaining_facets, force):
     """
     Move the outer cursor on, and re-seed the inner one for the facet now first.
@@ -287,10 +350,11 @@ def phase_section_essentials(section, job):
 #: six names are the `JobGatherInfoStatus.phase` values, and the five still
 #: missing are:
 #:
-#:   section_cluster_findings, section_find_facets, section_essentials_pyramid
+#:   section_find_facets, section_essentials_pyramid
 PHASES = {
     "blocks_find_facets": phase_blocks_find_facets,
     "blocks_summarize": phase_blocks_summarize,
+    "section_cluster_findings": phase_section_cluster_findings,
     "section_essentials": phase_section_essentials,
 }
 

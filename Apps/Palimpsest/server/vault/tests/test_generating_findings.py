@@ -23,10 +23,15 @@ from django.test import TestCase
 
 from service import answering
 from service.tests.provider import WITH_KEY, Asked, NoProviderCalls
-from vault.models import ContentInfoRecord, FindingOccurrence, SectionInfoRecord
+from vault.models import (
+    ContentInfoRecord,
+    FindingContext,
+    FindingOccurrence,
+    SectionInfoRecord,
+)
 from vault.tests import factories
 from vault.tools import manifests
-from vault.tools.findings import discard_block_leftovers
+from vault.tools.findings import discard_block_leftovers, resolve_clusters
 from vault.tools.generating import findings as generating
 
 QUOTE = "Mr Hyde arrived on the fourth morning"
@@ -434,3 +439,262 @@ class PromptTests(FindingsGeneratingTestCase):
         )
 
         self.assertIn("Summary Context: A stranger reaches the harbour.", asked.prompt)
+
+
+class ResolveClustersTests(TestCase):
+    """
+    The pure resolver, which decides what a clustering answer actually means
+    before a single row is written. Resolving first is what keeps an empty
+    cluster from becoming an entity with no mentions in it.
+    """
+
+    def setUp(self):
+        self.by_id = {"M1": "a", "M2": "b", "M3": "c"}
+
+    def test_a_cluster_resolves_to_its_mentions(self):
+        resolved, unknown, dupes, empties, left = resolve_clusters(
+            [{"name": "Hyde", "mention_ids": ["M1", "M3"]}], self.by_id
+        )
+        self.assertEqual(resolved, [("Hyde", ["a", "c"])])
+        self.assertEqual((unknown, dupes, empties), ([], [], []))
+        self.assertEqual(left, ["M2"])
+
+    def test_the_first_cluster_to_claim_a_mention_keeps_it(self):
+        """
+        An occurrence belongs to one entity. Without this a later singleton
+        quietly steals a mention out of an already assembled cluster.
+        """
+        resolved, _unknown, dupes, _empties, _left = resolve_clusters(
+            [
+                {"name": "Hyde", "mention_ids": ["M1", "M2"]},
+                {"name": "Hyde again", "mention_ids": ["M2"]},
+            ],
+            self.by_id,
+        )
+        self.assertEqual(resolved, [("Hyde", ["a", "b"])])
+        self.assertEqual(dupes, ["M2"])
+
+    def test_an_id_that_was_never_in_the_list_is_reported_not_guessed(self):
+        _resolved, unknown, _dupes, _empties, _left = resolve_clusters(
+            [{"name": "Nobody", "mention_ids": ["M9"]}], self.by_id
+        )
+        self.assertEqual(unknown, ["M9"])
+
+    def test_a_bare_number_is_an_unknown_id_rather_than_a_crash(self):
+        """
+        The schema asks for strings. A model that answers 1 has not told us
+        whether it counts from zero, and guessing files a mention under the
+        wrong entity while staying in range.
+        """
+        _resolved, unknown, _dupes, _empties, _left = resolve_clusters(
+            [{"name": "Hyde", "mention_ids": [1, None]}], self.by_id
+        )
+        self.assertEqual(unknown, [1, None])
+
+    def test_a_cluster_that_resolves_to_nothing_becomes_no_entity(self):
+        resolved, _unknown, _dupes, empties, left = resolve_clusters(
+            [{"name": "Ghost", "mention_ids": []}], self.by_id
+        )
+        self.assertEqual(resolved, [])
+        self.assertEqual(empties, ["Ghost"])
+        self.assertEqual(left, ["M1", "M2", "M3"])
+
+
+@WITH_KEY
+class ClusteringTests(FindingsGeneratingTestCase):
+    """
+    The clustering call, and the one thing it must get right: the flag goes on
+    only when the facet is settled. Flagging while blocks are still owed would
+    skip clustering next time and strand their findings for ever.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.occurrences = [
+            FindingOccurrence.objects.create(
+                of_facet=self.facet,
+                scope=FindingOccurrence.Scope.CONTENT,
+                in_book=self.book,
+                in_section=self.section,
+                in_block=self.blocks[index % len(self.blocks)],
+                in_block_pi=self.blocks[index % len(self.blocks)].path_id,
+                name=name,
+                description="Named on arrival.",
+                quote=QUOTE,
+            )
+            for index, name in enumerate(["Mr Hyde", "Hyde", "Utterson"])
+        ]
+
+    def clustering_with(self, clusters):
+        asked = Asked(fields={"clusters": clusters})
+        patcher = mock.patch.object(answering, "answer_object", asked.object_asked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return asked
+
+    def done_blocks(self):
+        for block in self.blocks:
+            factories.make_content_manifest(block, facets=["people"])
+
+    def section_flags(self):
+        return manifests.read_completed(SectionInfoRecord, self.section)[
+            "facet_contexts"
+        ]
+
+    def test_mentions_become_contexts_and_point_at_them(self):
+        self.done_blocks()
+        self.clustering_with(
+            [
+                {"name": "Mr Hyde", "mention_ids": ["M1", "M2"]},
+                {"name": "Utterson", "mention_ids": ["M3"]},
+            ]
+        )
+
+        result, error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertIsNone(error)
+        self.assertEqual(result["clusters"], 2)
+        first, second, third = (o.refresh_from_db() or o for o in self.occurrences)
+        self.assertEqual(first.of_context_id, second.of_context_id)
+        self.assertNotEqual(first.of_context_id, third.of_context_id)
+        self.assertEqual(first.of_context.name_probably, "Mr Hyde")
+        self.assertEqual(first.of_context.in_section, self.section)
+
+    def test_the_mentions_are_listed_under_opaque_ids(self):
+        """
+        Not ordinals: a bare number invites the model to decide for itself
+        whether the list is 0-based, and it has been seen deciding differently
+        within one answer.
+        """
+        asked = self.clustering_with([])
+
+        generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertIn("M1: Mr Hyde (Named on arrival.)", asked.prompt)
+        self.assertIn("M3: Utterson", asked.prompt)
+
+    def test_the_facet_is_flagged_when_every_block_is_done_too(self):
+        self.done_blocks()
+        self.clustering_with([{"name": "Everyone", "mention_ids": ["M1", "M2", "M3"]}])
+
+        result, _error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertTrue(result["settled"])
+        self.assertEqual(self.section_flags(), ["people"])
+
+    def test_it_is_not_flagged_while_a_block_is_still_owed(self):
+        """
+        The clustering is real and is kept; the claim that the facet is finished
+        is not made, because the blocks still to come will add mentions.
+        """
+        factories.make_content_manifest(self.blocks[0], facets=["people"])
+        self.clustering_with([{"name": "Everyone", "mention_ids": ["M1", "M2", "M3"]}])
+
+        result, _error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertEqual(result["clusters"], 1)
+        self.assertFalse(result["settled"])
+        self.assertEqual(self.section_flags(), [])
+
+    def test_it_is_not_flagged_when_the_answer_left_a_mention_out(self):
+        self.done_blocks()
+        self.clustering_with([{"name": "Mr Hyde", "mention_ids": ["M1", "M2"]}])
+
+        result, _error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertFalse(result["settled"])
+        self.assertEqual(self.section_flags(), [])
+        # And the mention left out keeps of_context NULL, which is what this
+        # phase's own query filters on, so a later run picks it up.
+        self.occurrences[2].refresh_from_db()
+        self.assertIsNone(self.occurrences[2].of_context_id)
+
+    def test_what_the_answer_got_wrong_is_recorded_rather_than_lost(self):
+        self.done_blocks()
+        self.clustering_with(
+            [
+                {"name": "Mr Hyde", "mention_ids": ["M1", "M1", "M9"]},
+                {"name": "Ghost", "mention_ids": []},
+            ]
+        )
+
+        with self.assertLogs("vault.tools.generating.findings", level="WARNING"):
+            generating.section_cluster_findings(self.section, self.facet)
+
+        record = self.section.inforecords.get(
+            kind=SectionInfoRecord.Kind.PROCESSING_MANIFEST
+        )
+        said = " ".join(record.content_js["log"][-1]["errors"])
+        self.assertIn("unknown mention id", said)
+        self.assertIn("claimed by more than one cluster", said)
+        self.assertIn("resolved to no occurrences", said)
+        self.assertIn("left unclustered", said)
+
+    def test_an_already_clustered_facet_costs_no_call(self):
+        factories.make_manifest(self.section, facet_contexts=["people"])
+        asked = self.clustering_with([])
+
+        result, error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertIsNone(error)
+        self.assertEqual(asked.calls, 0)
+        self.assertTrue(result["settled"])
+
+    def test_force_clusters_again_anyway(self):
+        factories.make_manifest(self.section, facet_contexts=["people"])
+        asked = self.clustering_with([{"name": "All", "mention_ids": ["M1"]}])
+
+        generating.section_cluster_findings(self.section, self.facet, force=True)
+
+        self.assertEqual(asked.calls, 1)
+
+    def test_nothing_left_to_cluster_flags_the_facet_without_a_call(self):
+        """
+        Every mention already has its entity and every block is done: the facet
+        is clustered, and saying so is what stops us looking again.
+        """
+        self.done_blocks()
+        holder = FindingContext.objects.create(
+            of_facet=self.facet, in_section=self.section, name_probably="All"
+        )
+        FindingOccurrence.objects.filter(
+            pk__in=[o.pk for o in self.occurrences]
+        ).update(of_context=holder)
+        asked = self.clustering_with([])
+
+        result, _error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertEqual(asked.calls, 0)
+        self.assertTrue(result["settled"])
+        self.assertEqual(self.section_flags(), ["people"])
+
+    def test_nothing_to_cluster_but_blocks_still_owed_claims_nothing(self):
+        asked = self.clustering_with([])
+        FindingOccurrence.objects.all().delete()
+
+        result, _error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertEqual(asked.calls, 0)
+        self.assertFalse(result["settled"])
+        self.assertEqual(self.section_flags(), [])
+
+    def test_a_failed_call_is_recorded_and_flags_nothing(self):
+        self.done_blocks()
+        self.answering_with(raises=RuntimeError("the provider said no"))
+
+        result, error = generating.section_cluster_findings(self.section, self.facet)
+
+        self.assertIsNone(result)
+        self.assertIn("the provider said no", error)
+        self.assertEqual(self.section_flags(), [])
+        record = self.section.inforecords.get(
+            kind=SectionInfoRecord.Kind.PROCESSING_MANIFEST
+        )
+        self.assertTrue(record.content_js["log"][-1]["errors"])
+
+    def test_the_slice_deadline_is_not_turned_into_a_message_here_either(self):
+        from service.runner.loop import SliceTimeout
+
+        self.answering_with(raises=SliceTimeout("slice exceeded its budget"))
+        with self.assertRaises(SliceTimeout):
+            generating.section_cluster_findings(self.section, self.facet)

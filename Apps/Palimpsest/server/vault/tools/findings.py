@@ -1,7 +1,8 @@
 """
-What a gather run has to clear away before it writes findings again.
+What a gather run clears away, and what it makes of a clustering answer.
 
-The pure half of the facet pipeline: no model call, no prompt, same answer every
+Two pure halves of the facet pipeline -- clearing away, and working out what a
+clustering answer means -- with no model call, no prompt, and the same answer every
 time. `generating/findings.py` is what then asks, and `curation.py` is what a
 person does by hand afterwards.
 
@@ -71,3 +72,58 @@ def discard_block_leftovers(section, blocks, facet):
         )
     return deleted
 
+
+def resolve_clusters(clusters, by_mention_id):
+    """
+    Map the clusters a model returned onto occurrences, touching no database.
+
+    Resolving before writing is what keeps a cluster that turns out to be empty
+    from leaving a context behind with nothing in it -- the API serialises such a
+    context as a real entity holding no mentions, and a reader who opens it finds
+    a chip that goes nowhere.
+
+    Returns `(resolved, unknown_ids, duplicate_ids, empty_clusters, unclustered)`:
+
+      resolved        `[(name, [occurrence, ...]), ...]`, only the clusters that
+                      hold at least one occurrence
+      unknown_ids     ids the answer named that were never in the list it was given
+      duplicate_ids   ids claimed by more than one cluster; the first keeps them
+      empty_clusters  names of clusters that resolved to nothing
+      unclustered     ids the answer left out altogether
+
+    The four lists of trouble are returned rather than raised, because none of
+    them spoils the clusters that did resolve: they are recorded in the manifest
+    as processing errors and the good work still lands.
+    """
+    resolved, unknown_ids, duplicate_ids, empty_clusters = [], [], [], []
+    claimed = set()
+
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            continue
+        found = []
+        for mention_id in cluster.get("mention_ids") or []:
+            # str(): the schema asks for strings, but a model that answers with a
+            # bare number should be reported as an unknown id rather than crash
+            # the phase.
+            key = ("" if mention_id is None else str(mention_id)).strip()
+            if key not in by_mention_id:
+                unknown_ids.append(mention_id)
+                continue
+            if key in claimed:
+                # An occurrence belongs to one entity. The first cluster to claim
+                # it wins, so a later singleton cannot quietly steal a mention
+                # out of an already assembled cluster.
+                duplicate_ids.append(key)
+                continue
+            claimed.add(key)
+            found.append(by_mention_id[key])
+
+        name = (cluster.get("name") or "").strip()
+        if found:
+            resolved.append((name, found))
+        else:
+            empty_clusters.append(name)
+
+    unclustered = [key for key in by_mention_id if key not in claimed]
+    return resolved, unknown_ids, duplicate_ids, empty_clusters, unclustered

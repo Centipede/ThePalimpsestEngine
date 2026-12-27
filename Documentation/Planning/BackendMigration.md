@@ -1877,9 +1877,36 @@ having the runner to write them for.
    regression. But it means the first library-wide facet run is a decision, not a formality, and the
    per-facet filter is what makes it survivable: a run for one facet leaves the others alone.
 
-   Still queued, in the order the work will go: `section_cluster_findings` (~286 lines),
-   `section_find_facets` (~312), `section_essentials_pyramid` (~870, planner half already
-   migrated).
+   **Four of six: `section_cluster_findings`**, which turns those mentions into entities. The facet
+   cursor again and no inner one: every unclustered mention of the facet in the section goes in one
+   call, because deciding that two differently described mentions are the same person is exactly the
+   judgement that needs to see them together. A section with a hundred mentions is one large call
+   rather than twenty small wrong ones.
+
+   Two details are load-bearing, and both were already right in the old implementation:
+
+   * **The mentions are listed under opaque ids** — `M1`, `M14` — and the prompt list and the lookup
+     table are built from one dict so they cannot drift. A bare ordinal invites the model to decide
+     for itself whether the list is 0-based, and it was observed deciding differently within a
+     single answer, which files a mention under the wrong entity *silently*, because the index is
+     still in range.
+   * **The flag goes on only when the facet is settled**: nothing left unclustered, and every block
+     of the section already done for that facet. Flagging while blocks are still owed would skip
+     clustering on the next run and strand those blocks' findings unclustered for ever — which is
+     precisely the failure a binary flag has to avoid. It is tracked in `facet_contexts` rather than
+     `facets` because clustering and section-level extraction are different work on the same facet,
+     and conflating them makes one skip the other.
+
+   The resolving happens before any row is written, in the pure `resolve_clusters`: a cluster that
+   turns out to hold nothing must not leave a context behind, because the API serialises such a
+   context as a real entity and the reader gets a chip that opens onto no mentions. What the answer
+   got wrong — unknown ids, a mention claimed twice, an empty cluster, a mention left out — is
+   recorded in the manifest as processing errors rather than raised, because none of it spoils the
+   clusters that did resolve, and an unclustered mention keeps `of_context` NULL, which is what this
+   phase's own query filters on.
+
+   Still queued: `section_find_facets` (~312 lines) and `section_essentials_pyramid` (~870, planner
+   half already migrated).
 
    **Queued was right and silent was not.** The first person to press the button on the finished
    runner got a task, eight jobs and a log holding one line: "advisory lock taken". Nothing was

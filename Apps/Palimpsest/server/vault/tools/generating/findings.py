@@ -1,5 +1,12 @@
 """
-Asking one facet of five blocks at a time: the block-level findings.
+Asking about findings: five blocks at a time, then the section's mentions at once.
+
+Two phases live here because they are two halves of one idea. `blocks_find_facets`
+reads paragraphs and reports mentions; `section_cluster_findings` reads those
+mentions and decides which of them are the same thing. The first writes
+occurrences with no context; the second is the only thing that gives them one.
+
+## The block pass
 
 One facet, one batch, one call. The facet's own query carries the instruction --
 the whole point of a facet is that what to look for is data rather than code --
@@ -33,13 +40,14 @@ from service import answering
 from vault.models import (
     ContentInfoRecord,
     EssentialDigest,
+    FindingContext,
     FindingOccurrence,
     SectionInfoRecord,
     derive_finding_scope,
     get_active_facets_for_book,
 )
 from vault.tools import manifests
-from vault.tools.findings import discard_block_leftovers
+from vault.tools.findings import discard_block_leftovers, resolve_clusters
 from vault.tools.languages import language_name
 from vault.tools.quotes import locate_quote
 
@@ -437,3 +445,270 @@ def _record_batch_failure(blocks, facet, message):
     )
     return message
 
+
+# ---------------------------------------------------------------------------
+# Clustering: the mentions of one facet in one section into entities
+# ---------------------------------------------------------------------------
+
+#: What goes in the section manifest log when clustering writes.
+CLUSTER_OPERATION = "cluster_findings"
+
+#: How many ids of one kind of trouble go in the manifest. A long section should
+#: not bloat the JSON with a list nobody will read past the twentieth entry.
+TROUBLE_SAMPLE = 20
+
+
+def cluster_schema():
+    return {
+        "clusters": {
+            "type": "array",
+            "description": "One entry per distinct entity.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": (
+                            "The consolidated name for this entity, in the "
+                            "language of the source text, keeping proper names "
+                            "in the form used in the text."
+                        ),
+                    },
+                    "mention_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "The ids of the mentions that refer to this entity, "
+                            'copied exactly as they appear in the list, e.g. "M1", '
+                            '"M14". Never positions, offsets or bare numbers. '
+                            "Every mention id in the list must appear in exactly "
+                            "one cluster."
+                        ),
+                    },
+                },
+                "required": ["name", "mention_ids"],
+            },
+        }
+    }
+
+
+def build_cluster_instruction(facet, language):
+    lang = language_name(language) or "the language of the source text"
+    return (
+        f"You are an expert at clustering mentions of {facet.machine_name_plural} "
+        "in a text. You will be given a list of mentions, each one labelled with "
+        "an id such as M1 and followed by its name and a brief description. Group "
+        "the mentions that refer to the same unique entity. For each group, "
+        "provide a consolidated name and the ids of the mentions that belong to "
+        "it.\n"
+        "CRITICAL: return the mention ids exactly as they appear in the list. "
+        "Never return a position, an offset or a bare number, and never invent an "
+        "id that is not in the list.\n"
+        "Every mention id in the list must appear in exactly one cluster. A "
+        "mention that belongs with no other mention forms a cluster of its own.\n"
+        f"IMPORTANT: The mentions are written in {lang}. Write every consolidated "
+        f"name in {lang} as well, keeping proper names in the form used in the "
+        "text. Do not translate into English."
+    )
+
+
+def mention_ids_for(occurrences):
+    """
+    `{"M1": occurrence, ...}`, which is both the prompt's list and the lookup.
+
+    **Opaque ids rather than ordinals.** A bare number invites the model to decide
+    for itself whether the list is 0-based or 1-based, and it has been observed
+    deciding differently within one answer -- which files a mention under the
+    wrong entity silently, because the index is still in range. The prompt and
+    the lookup are built from this one dict so that the two cannot drift.
+    """
+    return {f"M{index + 1}": occurrence for index, occurrence in enumerate(occurrences)}
+
+
+def section_cluster_findings(section, facet, force=False):
+    """
+    One facet of one section: the mentions become entities. One call.
+
+    Returns `({"clusters": n, "occurrences": n, "settled": bool}, None)`, or
+    `(None, message)` when the call failed.
+
+    **The flag goes on only when the facet is genuinely settled**: nothing left
+    unclustered, and every block of the section already done for this facet.
+    Flagging while blocks are still pending would skip clustering on the next run
+    and leave those blocks' findings permanently unclustered -- which is exactly
+    what a binary flag has to avoid. The phase is tracked in `facet_contexts`
+    rather than `facets`, because clustering and section-level extraction are
+    different work on the same facet and one must not skip the other.
+    """
+    blocks = list(section.contents_ordered())
+
+    if not force:
+        done = manifests.read_completed(SectionInfoRecord, section)["facet_contexts"]
+        if facet.machine_name_plural in done:
+            return {"clusters": 0, "occurrences": 0, "settled": True}, None
+
+    # Only block-level findings are clustered, selected by `scope` rather than by
+    # a pointer test. A section-level finding carries a subquery tag and the API
+    # selects it by scope too, so attaching one to a context makes it vanish from
+    # the section's findings altogether.
+    occurrences = list(
+        FindingOccurrence.objects.filter(
+            in_section=section,
+            of_facet=facet,
+            of_context__isnull=True,
+            scope=FindingOccurrence.Scope.CONTENT,
+        ).order_by("pk")
+    )
+
+    if not occurrences:
+        # Nothing left unclustered. If every block is done too, the facet is
+        # clustered and the flag stops us looking again; otherwise leave it for
+        # after the blocks finish.
+        pending = manifests.filter_pending(
+            ContentInfoRecord, blocks, facet=facet.machine_name_plural
+        )
+        if not pending:
+            manifests.update_section_manifest(
+                section,
+                facet_context=facet.machine_name_plural,
+                operation=CLUSTER_OPERATION,
+                notes={
+                    "facet_id": facet.pk,
+                    "facet_name": facet.name,
+                    "clusters": 0,
+                    "occurrences": 0,
+                    "nothing_to_cluster": True,
+                },
+            )
+            return {"clusters": 0, "occurrences": 0, "settled": True}, None
+        return {"clusters": 0, "occurrences": 0, "settled": False}, None
+
+    by_mention_id = mention_ids_for(occurrences)
+    listing = "\n".join(
+        f"{mention_id}: {occurrence.name} ({occurrence.description})"
+        for mention_id, occurrence in by_mention_id.items()
+    )
+
+    try:
+        answer = answering.answer_object(
+            f"Please group these mentions:\n{listing}",
+            build_cluster_instruction(facet, section.of_book.language),
+            cluster_schema(),
+            name="finding_clusters",
+        )
+    except answering.ProviderUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any provider failure is a message
+        message = f"Clustering {facet.machine_name_plural} failed: {exc}"
+        manifests.update_section_manifest(
+            section,
+            operation=CLUSTER_OPERATION,
+            notes={"facet_id": facet.pk, "facet_name": facet.name},
+            errors=[message],
+        )
+        logger.warning(
+            "cluster_findings: section %s, facet %s: %s",
+            section.path_full,
+            facet.machine_name_plural,
+            message,
+        )
+        return None, message
+
+    resolved, unknown, duplicates, empties, unclustered = resolve_clusters(
+        answer.get("clusters") or [], by_mention_id
+    )
+
+    created = write_clusters(section, facet, resolved)
+
+    errors = _trouble(unknown, duplicates, empties, unclustered, len(occurrences))
+
+    # Re-read: the blocks may have moved on while the call was out.
+    pending = manifests.filter_pending(
+        ContentInfoRecord, blocks, facet=facet.machine_name_plural
+    )
+    settled = not unclustered and not pending
+    notes = {
+        "facet_id": facet.pk,
+        "facet_name": facet.name,
+        "clusters": created,
+        "occurrences": len(occurrences),
+    }
+    if pending:
+        notes["blocks_pending"] = len(pending)
+
+    manifests.update_section_manifest(
+        section,
+        facet_context=facet.machine_name_plural if settled else None,
+        operation=CLUSTER_OPERATION,
+        notes=notes,
+        errors=errors or None,
+    )
+
+    logger.info(
+        "cluster_findings: %s in section %s: %s mention(s) into %s entit%s%s.",
+        facet.machine_name_plural,
+        section.path_full,
+        len(occurrences),
+        created,
+        "y" if created == 1 else "ies",
+        "" if settled else " (not settled yet)",
+    )
+    return {"clusters": created, "occurrences": len(occurrences), "settled": settled}, None
+
+
+def write_clusters(section, facet, resolved):
+    """
+    One context per resolved cluster, and its mentions pointed at it.
+
+    `name_probably` rather than a name: a consolidated name is a reading of the
+    mentions, which identity matching may later replace with a real one.
+    """
+    created = 0
+    for name, occurrences in resolved:
+        context = FindingContext.objects.create(
+            of_facet=facet,
+            in_book_mn=section.of_book.machine_name,
+            in_section=section,
+            in_section_pf=str(section.path_full),
+            name_probably=name,
+        )
+        FindingOccurrence.objects.filter(
+            pk__in=[occurrence.pk for occurrence in occurrences]
+        ).update(of_context=context)
+        created += 1
+    return created
+
+
+def _trouble(unknown, duplicates, empties, unclustered, total):
+    """
+    What the answer got wrong, as manifest errors rather than silence.
+
+    None of it spoils the clusters that did resolve, and an unclustered mention
+    keeps `of_context` NULL -- which is exactly what this phase's own query
+    filters on, so a later run picks it up.
+    """
+    errors = []
+    if unknown:
+        errors.append(
+            f"Clustering returned {len(unknown)} unknown mention id(s): "
+            f"{unknown[:TROUBLE_SAMPLE]}"
+        )
+    if duplicates:
+        errors.append(
+            f"{len(duplicates)} mention id(s) claimed by more than one cluster, "
+            f"kept in the first: {duplicates[:TROUBLE_SAMPLE]}"
+        )
+    if empties:
+        errors.append(
+            f"{len(empties)} cluster(s) resolved to no occurrences: "
+            f"{empties[:TROUBLE_SAMPLE]}"
+        )
+    if unclustered:
+        errors.append(
+            f"{len(unclustered)} of {total} mention(s) left unclustered: "
+            f"{unclustered[:TROUBLE_SAMPLE]}"
+        )
+    for message in errors:
+        logger.warning("cluster_findings: %s", message)
+    return errors
